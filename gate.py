@@ -333,13 +333,17 @@ class UI:
         self.q.put(cmd)
 
     def _pump(self):
-        try:
-            while True:
-                cmd, *rest = self.q.get_nowait()
-                getattr(self, "_do_" + cmd)(*rest)
-        except queue.Empty:
-            pass
+        # Reschedule first: a command that raises or blocks must never stop the dialogs.
         self.root.after(100, self._pump)
+        while True:
+            try:
+                cmd, *rest = self.q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                getattr(self, "_do_" + cmd)(*rest)
+            except Exception:
+                log.exception("UI command %s failed", cmd)
 
     async def ask(self, heading, purpose, origin, note, hold, code=""):
         """True (allowed), False (denied) or None (unanswered within hold seconds)."""
@@ -448,9 +452,23 @@ class UI:
             self.enroll_win.destroy()
             self.enroll_win = None
 
-    def _do_notice_quit(self, text, quit_fn):
-        messagebox.showinfo("Gate", text)
-        threading.Thread(target=quit_fn, daemon=True).start()
+    def _do_notice(self, text, quit_fn=None):
+        """Not a messagebox: a modal one would hold the UI thread, and every dialog with it."""
+        w = tk.Toplevel(self.root)
+        w.title("Gate")
+        w.attributes("-topmost", True)
+        w.resizable(False, False)
+        tk.Label(w, text=text, font=("Segoe UI", 10), wraplength=440, justify="left").pack(padx=16, pady=(14, 8), anchor="w")
+
+        def ok():
+            w.destroy()
+            if quit_fn:
+                threading.Thread(target=quit_fn, daemon=True).start()
+        ttk.Button(w, text="OK", command=ok).pack(pady=(0, 12))
+        w.protocol("WM_DELETE_WINDOW", ok)
+        w.update_idletasks()
+        w.geometry(f"+{(w.winfo_screenwidth() - w.winfo_width()) // 2}+{(w.winfo_screenheight() - w.winfo_height()) // 3}")
+        w.lift()
 
     def _do_window(self, core):
         """The status window: what has access, what it did, and buttons to stop it."""
@@ -686,7 +704,8 @@ class Core:
         audit(event="left_relay", why=why)
         print(f"\n  This PC left the gate: {why}\n", flush=True)
         self.ui.post("enroll_close")
-        self.ui.post("notice_quit", f"This PC left the gate: {why}", self.quit)
+        # With the old tunnel still serving, losing the relay is no reason to stop the gate.
+        self.ui.post("notice", f"This PC left the gate: {why}", None if self.args.tunnel else self.quit)
 
     def label(self, name):
         return next((b.label for b in self.backends if b.name == name), name)
