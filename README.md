@@ -155,7 +155,7 @@ The gate supervises windows-mcp (`uvx --from <git pin> windows-mcp serve --trans
 
 ## Operating it
 
-- **The laptop on the relay:** it keeps its checkout and task, and adds `--box laptop --lifetime forever --chrome --data-dir %LOCALAPPDATA%\mcp-windows-gate` to the task's command. The first start shows a join code; once approved, the key lives in the old data folder as `box.key`, beside `bearer.txt` and `browser-key.txt`, so `--tunnel` can keep running alongside until the switch-over.
+- **The laptop on the relay** (as `louietyj-pc`, since 2026-12-19): it keeps its checkout and task, and adds `--box louietyj-pc --lifetime forever --chrome --data-dir %LOCALAPPDATA%\mcp-windows-gate` to the task's command and the Start menu shortcut. The first start shows a join code; once approved, the key lives in the old data folder as `box.key`, beside `bearer.txt` and `browser-key.txt`, so `--tunnel` can keep running alongside until the switch-over.
 - **Tests,** on Linux, against a local copy of the Worker:
   ```bash
   cd relay && npx wrangler dev --port 8787 --var CONNECTOR_BEARER:test --var BROWSER_KEY:bk \
