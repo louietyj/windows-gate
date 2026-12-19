@@ -171,6 +171,8 @@ The gate supervises windows-mcp (`uvx --from windows-mcp==0.9.1 windows-mcp serv
 
 ## Gotchas
 
+- **The installer avoids PowerShell module cmdlets** where a module can replace them: on the laptop, PSCX's `Expand-Archive` refuses a destination that doesn't exist yet, so zips are opened with .NET's `System.IO.Compression.ZipFile`.
+- **Nothing runs from `app\`.** The Start menu entry, the sign-in entry and restarts all start in the install folder, because an update renames `app\`, and Windows won't rename a folder that is some process's working directory.
 - **pystray** passes `(icon, item)` to as many parameters as an action has, and a `v=value` default counts as one. Bind values with a factory (`revoker`, `copier`).
 - **The backends `from gate import …`** while `gate.py` runs as `__main__`. `main()` registers itself as `gate` first; otherwise the backends get a second copy of the module, with its own activity list.
 - **Tk** runs on the main thread. The asyncio server and pystray each run on their own thread and reach Tk through `UI.post`.
