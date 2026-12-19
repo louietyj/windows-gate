@@ -164,6 +164,7 @@ The gate supervises windows-mcp (`uvx --from <git pin> windows-mcp serve --trans
   ```
   `DEV_OWNER` stands in for Access and turns off the rate limit; it is never set in production.
 - **Start menu:** "Windows Gate" runs the same `uvw` command, so it starts the gate or replaces a running one.
+- **Updating.** The laptop: `git -C $env:USERPROFILE\mcp-windows-gate pull`, then "Windows Gate" from the Start menu. A PC that joined with `join.ps1`: run the join line again with the same name and lifetime; it fetches `main`, finds its saved key (no new code to approve), and restarts the gate. Relay changes need neither: they deploy from `relay/` with `wrangler deploy`.
 - **Restart:** `Stop-ScheduledTask mcp-windows-gate; Start-ScheduledTask mcp-windows-gate`. Stopping kills only the `uvw` launcher and leaves the gate running, so each new gate terminates the previous one itself. It identifies it from `gate.pid`, which stores PID plus creation time, so a recycled PID can't match.
 - **Rotate the bearer:** delete `bearer.txt`, restart, then paste the new token into the connector. For the browser key, delete `browser-key.txt`, restart, then update the skill's `windows.json` and re-upload the zip.
 - **Test copy beside the live one:** `uv run --script gate.py --port 9341 --hold 10 --no-replace --only mcp-windows`, with no `--tunnel`. The pinchtab backend's ports are fixed, so test it with the live gate stopped, or with `--only pinchtab` while the live one is down.

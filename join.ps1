@@ -136,6 +136,9 @@ if ($Forever) {
         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
         Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings `
             -Principal $principal -Force | Out-Null
+        # On a re-run (an update) the task may still count as running, and IgnoreNew would skip the
+        # start; the new gate then replaces the old one itself.
+        Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
         Start-ScheduledTask -TaskName $task
         Say "Installed the logon task $task, and started it."
     } catch {
