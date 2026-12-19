@@ -323,6 +323,7 @@ class UI:
 
     def __init__(self):
         self.root = tk.Tk()
+        set_window_icon(self.root)
         self.root.withdraw()
         self.q: queue.Queue = queue.Queue()
         self.root.after(100, self._pump)
@@ -373,7 +374,7 @@ class UI:
     def _do_dialog(self, req):
         w = tk.Toplevel(self.root)
         req.win = w
-        w.title("Gate: grant access?")
+        w.title("Windows Gate: grant access?")
         w.attributes("-topmost", True)
         w.resizable(False, False)
         w.protocol("WM_DELETE_WINDOW", lambda: self._decide(req, False))
@@ -455,7 +456,7 @@ class UI:
     def _do_notice(self, text, quit_fn=None):
         """Not a messagebox: a modal one would hold the UI thread, and every dialog with it."""
         w = tk.Toplevel(self.root)
-        w.title("Gate")
+        w.title("Windows Gate")
         w.attributes("-topmost", True)
         w.resizable(False, False)
         tk.Label(w, text=text, font=("Segoe UI", 10), wraplength=440, justify="left").pack(padx=16, pady=(14, 8), anchor="w")
@@ -482,7 +483,7 @@ class UI:
             self.window.focus_force()
             return
         w = self.window = tk.Toplevel(self.root)
-        w.title("Gate")
+        w.title("Windows Gate")
         w.geometry("1000x620")
         w.minsize(760, 440)
         pad = {"padx": 12, "anchor": "w"}
@@ -573,6 +574,15 @@ class UI:
         self.root.quit()
 
 
+ICON = pathlib.Path(__file__).with_name("windows-gate.ico")
+
+
+def set_window_icon(root):
+    """The green G on every window of this Tk root, not Tk's feather. A .ico needs Windows."""
+    if sys.platform == "win32" and ICON.exists():
+        root.iconbitmap(default=str(ICON))
+
+
 def tray_image(color):
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -630,12 +640,12 @@ def build_tray(core, on_quit):
             yield pystray.MenuItem("Leave (this PC stops being a box)", lambda: core.leave())
         yield pystray.MenuItem("Quit (this PC leaves the gate)" if core.args.portable else "Quit", lambda: on_quit())
 
-    icon = pystray.Icon("windows-gate", tray_image(IDLE), "Gate", pystray.Menu(items))
+    icon = pystray.Icon("windows-gate", tray_image(IDLE), "Windows Gate", pystray.Menu(items))
 
     def refresh():
         n = len(grants.snapshot())
         icon.icon = tray_image(PAUSED_C if grants.paused else LIVE if n else IDLE)
-        icon.title = f"Gate: {'paused' if grants.paused else f'{n} live grant(s)'}"
+        icon.title = f"Windows Gate: {'paused' if grants.paused else f'{n} live grant(s)'}"
         icon.update_menu()
 
     return icon, refresh
@@ -868,7 +878,7 @@ def main():
                     time.sleep(0.1)
         else:
             tk.Tk().withdraw()
-            messagebox.showerror("Gate", f"Port {port} is in use by something other than a previous gate.")
+            messagebox.showerror("Windows Gate", f"Port {port} is in use by something other than a previous gate.")
             return
 
     core = Core(args, Grants(), UI(), KillOnCloseJob())

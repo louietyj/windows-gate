@@ -97,6 +97,7 @@ def _center(w):
 def setup_window(settings, portable):
     """First launch: choose this PC's name and options. Returns False if Louie cancels."""
     root = tk.Tk()
+    gate.set_window_icon(root)
     root.title("Windows Gate: set up this PC")
     root.attributes("-topmost", True)
     root.resizable(False, False)
