@@ -23,7 +23,7 @@ from aiohttp import web
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import relay_link  # noqa: E402
 
-BASE = sys.argv.pop(1) if len(sys.argv) > 1 else "http://127.0.0.1:8787"
+BASE = sys.argv.pop(1) if __name__ == "__main__" and len(sys.argv) > 1 else "http://127.0.0.1:8787"
 BEARER, BROWSER_KEY = "test", "bk"
 LOCAL_BEARER, LOCAL_KEY = "local-bearer", "local-key"
 BIG = 5 * 1024 * 1024
