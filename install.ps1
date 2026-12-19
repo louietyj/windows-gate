@@ -20,7 +20,7 @@ $UvVersion = "0.14.0"
 $UvWheel = "https://files.pythonhosted.org/packages/bf/58/06a44d31faa6c149eb8ff52b5f8788a1a7ab49a99600d648c49c96d0f53d/uv-0.14.0-py3-none-win_amd64.whl"
 $UvSha256 = "bf2aa77b0798ddc74520593c4a89f37deca603761eec08a792587a934f42ecb3"
 $Repo = "louietyj/windows-gate"
-$AppFiles = "^[^/\\]+[/\\]([A-Za-z0-9_]+\.py|gate\.py\.lock|uninstall\.ps1)$"   # app.py's APP_FILES
+$AppFiles = "^[^/\\]+[/\\]([A-Za-z0-9_]+\.py|gate\.py\.lock|windows-gate\.ico|uninstall\.ps1)$"   # app.py's APP_FILES
 if ($Portable) {
     # Nothing outlives the window: uv, Python and the app all live in one temp folder.
     $Root = Join-Path $env:TEMP ("WindowsGate-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -108,12 +108,14 @@ $s.TargetPath = $uvw
 $s.Arguments = $launch
 $s.WorkingDirectory = $Root   # not $App: an update renames it, which a working directory blocks
 $s.Description = "Lets cloud Claude ask to use this PC"
+$s.IconLocation = "$App\windows-gate.ico"
 $s.Save()
 
 $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\WindowsGate"
 New-Item -Path $key -Force | Out-Null
 $uninstall = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$Root\uninstall.ps1`""
 @{ DisplayName = "Windows Gate"; DisplayVersion = $sha.Substring(0, 7); Publisher = "louietyj"; InstallLocation = $Root
+   DisplayIcon = "$App\windows-gate.ico"
    UninstallString = $uninstall; QuietUninstallString = $uninstall }.GetEnumerator() |
     ForEach-Object { New-ItemProperty -Path $key -Name $_.Key -Value $_.Value -Force | Out-Null }
 foreach ($n in "NoModify", "NoRepair") { New-ItemProperty -Path $key -Name $n -Value 1 -PropertyType DWord -Force | Out-Null }

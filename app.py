@@ -31,7 +31,7 @@ NAME_RE = r"[a-z][a-z0-9-]{0,19}"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "Windows Gate"
 CHECK_EVERY = 6 * 3600
-APP_FILES = re.compile(r"^[^/]+/([A-Za-z0-9_]+\.py|gate\.py\.lock|uninstall\.ps1)$")
+APP_FILES = re.compile(r"^[^/]+/([A-Za-z0-9_]+\.py|gate\.py\.lock|windows-gate\.ico|uninstall\.ps1)$")
 
 
 def version():

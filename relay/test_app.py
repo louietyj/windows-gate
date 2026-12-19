@@ -151,7 +151,7 @@ class Updates(unittest.IsolatedAsyncioTestCase):
         app.install_update("abcdef1234567890")
         names = {p.name for p in self.app_dir.iterdir()}
         self.assertTrue({"gate.py", "app.py", "relay_link.py", "mcp_windows.py", "pinchtab_windows.py",
-                         "gate.py.lock", "VERSION", "REF"} <= names)
+                         "gate.py.lock", "windows-gate.ico", "VERSION", "REF"} <= names)
         self.assertNotIn("README.md", names)
         self.assertEqual((self.app_dir / "VERSION").read_text(), "abcdef123456")
         self.assertEqual((self.tmp / "app.old" / "VERSION").read_text(), "old000000000")
