@@ -470,6 +470,10 @@ class UI:
         w.geometry(f"+{(w.winfo_screenwidth() - w.winfo_width()) // 2}+{(w.winfo_screenheight() - w.winfo_height()) // 3}")
         w.lift()
 
+    def _do_settings(self, core):
+        import app
+        app.settings_window(self, core)
+
     def _do_window(self, core):
         """The status window: what has access, what it did, and buttons to stop it."""
         if self.window is not None and self.window.winfo_exists():
@@ -597,6 +601,9 @@ def build_tray(core, on_quit):
         yield pystray.Menu.SEPARATOR
         if core.link:
             yield pystray.MenuItem(core.relay_line(), None, enabled=False)
+        if core.args.app:
+            yield pystray.MenuItem("Settings…", lambda: ui.post("settings", core))
+            yield pystray.MenuItem("Check for updates", lambda: core.check_updates())
         yield pystray.MenuItem("Paused: every request is refused" if grants.paused
                                else f"{len(gs)} live grant(s)", None, enabled=False)
         for g in gs:
@@ -621,7 +628,7 @@ def build_tray(core, on_quit):
         yield pystray.MenuItem("Open data folder", lambda: os.startfile(DATA))
         if core.link:
             yield pystray.MenuItem("Leave (this PC stops being a box)", lambda: core.leave())
-        yield pystray.MenuItem("Quit", lambda: on_quit())
+        yield pystray.MenuItem("Quit (this PC leaves the gate)" if core.args.portable else "Quit", lambda: on_quit())
 
     icon = pystray.Icon("windows-gate", tray_image(IDLE), "Gate", pystray.Menu(items))
 
@@ -652,7 +659,13 @@ class Core:
         self.refresh_tray = lambda: None
         self.quit = lambda: None
         self.link: relay_link.RelayLink | None = None
+        self.settings = None  # app.Settings, when installed or portable
+        self.update_now: asyncio.Event | None = None
         grants.on_change = self._grants_changed
+
+    def check_updates(self):
+        if self.loop and self.update_now:
+            self.loop.call_soon_threadsafe(self.update_now.set)
 
     @property
     def box(self):
@@ -669,9 +682,13 @@ class Core:
                 "chrome_attached": any(getattr(b, "attached", lambda: False)() for b in self.backends)}
 
     def leave(self):
-        """The hub forgets this PC, its saved key is deleted, and the gate quits."""
+        """The hub forgets this PC, its saved key is deleted, and the gate quits. Opened
+        again, the app asks for a name afresh."""
         if self.link and self.loop:
             fut = self.link.leave()
+            if self.settings:
+                self.settings.name = None
+                self.settings.save()
             threading.Thread(target=lambda: (fut.result(10), self.quit()), daemon=True).start()
 
     def on_code(self, code, url, expires):
@@ -685,6 +702,9 @@ class Core:
         if text.startswith(("approved", "connected")):
             self.grants.prefix = f"g.{self.link.box}."
             self.ui.post("enroll_close")
+            if self.settings and self.settings.name != self.link.box:  # approved under another name
+                self.settings.name = self.link.box
+                self.settings.save()
         if text.startswith("approved"):
             print(f"  Approved. Joined as \"{self.link.box}\", staying "
                   f"{relay_link.describe_lifetime(self.link.lifetime)}.\n"
@@ -742,6 +762,11 @@ class Core:
         tasks = [asyncio.ensure_future(b.run(stop)) for b in self.backends]
         if self.link:
             tasks.append(asyncio.ensure_future(self.run_link()))
+        if self.args.app:
+            import app
+            self.update_now = asyncio.Event()
+            tasks += [asyncio.ensure_future(app.serve_show(self)),
+                      asyncio.ensure_future(app.update_loop(self, self.update_now))]
         if self.args.tunnel:
             cf = shutil.which("cloudflared") or "cloudflared"
             tasks.append(asyncio.ensure_future(supervise("cloudflared", [
@@ -771,12 +796,16 @@ def main():
     import pinchtab_windows
 
     ap = argparse.ArgumentParser()
+    ap.add_argument("--app", action="store_true", help="run as the installed app (install.ps1's Start menu entry)")
+    ap.add_argument("--portable", action="store_true", help="run without installing: leave the gate on quit (run.ps1)")
+    ap.add_argument("--restart", action="store_true", help="with --app: replace a running copy instead of showing it")
+    ap.add_argument("--leave", action="store_true", help="with --app: tell the relay this PC is leaving, then exit")
     ap.add_argument("--box", help="join the relay as this PC name ([a-z][a-z0-9-]{0,19}); without it, no relay")
     ap.add_argument("--relay", default="https://gate.louietyj.me", help="the relay's address")
     ap.add_argument("--lifetime", default="forever",
                     help="how long this PC stays joined: close (until the parent window closes), idle:2h, 12h, forever")
     ap.add_argument("--chrome", action="store_true", help="on a relay box, also offer Chrome (pinchtab)")
-    ap.add_argument("--parent-pid", type=int, help="leave the relay when this process exits (join.ps1 passes its own)")
+    ap.add_argument("--parent-pid", type=int, help="leave the relay when this process exits (run.ps1 passes its own)")
     ap.add_argument("--data-dir", help="keep state here (the laptop passes its old mcp-windows-gate folder)")
     ap.add_argument("--tunnel", default="", help="named cloudflared tunnel to run (empty: none)")
     ap.add_argument("--no-replace", dest="replace", action="store_false",
@@ -786,6 +815,17 @@ def main():
     pinchtab_windows.add_args(ap)
     args = ap.parse_args()
     args.relay = args.relay.rstrip("/")
+    settings = None
+    if args.app or args.portable:
+        import app
+        settings = app.prepare(args)
+        if settings is None:
+            return
+        if args.leave:
+            key = DATA / "box.key"
+            if key.exists():
+                asyncio.run(relay_link.leave_with_key(args.relay, key.read_text().strip()))
+            return
     if args.box is not None and not re.fullmatch(r"[a-z][a-z0-9-]{0,19}", args.box):
         ap.error("--box must match [a-z][a-z0-9-]{0,19}")
     try:
@@ -795,7 +835,9 @@ def main():
     # Only a PC that stays joined keeps state: anything shorter lives in a temp folder
     # deleted at exit, takes free ports, and leaves a previous gate alone.
     persistent = not args.box or args.lifetime == "forever"
-    if args.data_dir:
+    if args.app or args.portable:
+        pass  # app.prepare chose the folder
+    elif args.data_dir:
         set_data(args.data_dir)
     elif not args.box:
         set_data(LOCAL / "mcp-windows-gate")
@@ -828,6 +870,7 @@ def main():
             return
 
     core = Core(args, Grants(), UI(), KillOnCloseJob())
+    core.settings = settings
     if args.box:
         core.grants.prefix = f"g.{args.box}."
     core.backends = [m.Backend(core) for m in modules]
@@ -845,6 +888,12 @@ def main():
     stop = asyncio.Event()
 
     def quit_all():
+        if core.link and args.lifetime == "close":
+            try:
+                core.link.leave().result(5)  # a temporary PC leaves the gate when it quits
+            except Exception:
+                pass
+
         def stop_soon():
             stop.set()
         loop.call_soon_threadsafe(stop_soon)
@@ -868,6 +917,7 @@ def main():
     core.ui.root.mainloop()
     loop.call_soon_threadsafe(stop.set)
     if not persistent:
+        logging.disable(logging.CRITICAL)  # the loop thread may still log; its file is about to go
         logging.shutdown()
         shutil.rmtree(DATA, ignore_errors=True)
 

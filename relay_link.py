@@ -104,6 +104,15 @@ def parse_rpc_body(ctype, body):
     return json.loads(text)
 
 
+async def leave_with_key(url, key):
+    """Tell the relay this PC is leaving, without running the gate (the uninstaller)."""
+    ws_url = re.sub(r"^http", "ws", url.rstrip("/"))
+    async with aiohttp.ClientSession(trust_env=True) as http:
+        async with http.ws_connect(f"{ws_url}/box/connect", headers={"Authorization": f"Box {key}"}) as ws:
+            await ws.send_str(json.dumps({"t": "leave"}))
+            await ws.receive(timeout=5)
+
+
 class RelayLink:
     def __init__(self, url, box, lifetime, locals_, *, chrome=False, key_file=None, parent_pid=None,
                  hostname="", version="", on_code=None, on_status=None, on_pause=None, state=None):
@@ -210,7 +219,7 @@ class RelayLink:
                 if e.status == 403:
                     if self.key_file:
                         pathlib.Path(self.key_file).unlink(missing_ok=True)
-                    raise Ended("this PC was removed from the gate: run the join line again to rejoin")
+                    raise Ended("this PC was removed from the gate: open Windows Gate again to rejoin")
                 self.set_status(f"relay answered HTTP {e.status}; retrying in {backoff} s")
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
                 self.set_status(f"relay unreachable ({e.__class__.__name__}); retrying in {backoff} s")

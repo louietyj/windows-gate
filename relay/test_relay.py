@@ -91,6 +91,7 @@ class Box:
 
     def __init__(self, name, lifetime="forever", chrome=True):
         self.name, self.lifetime, self.chrome = name, lifetime, chrome
+        self.chrome_at_join = chrome  # what the join request says; the backends say what the PC really offers
         self.codes = asyncio.Queue()
         self.ended = None
 
@@ -99,7 +100,7 @@ class Box:
         locals_ = {"mcp": relay_link.Local(self.fake.port, "Authorization", f"Bearer {LOCAL_BEARER}")}
         if self.chrome:
             locals_["chrome"] = relay_link.Local(self.fake.port, "X-Gate-Key", LOCAL_KEY)
-        self.link = relay_link.RelayLink(BASE, self.name, self.lifetime, locals_, chrome=self.chrome,
+        self.link = relay_link.RelayLink(BASE, self.name, self.lifetime, locals_, chrome=self.chrome_at_join,
                                          hostname="TEST-PC", version="test",
                                          on_code=lambda c, u, e: self.codes.put_nowait(c))
         self.task = asyncio.ensure_future(self._run())
@@ -295,6 +296,20 @@ class Relay(unittest.IsolatedAsyncioTestCase):
                 break
             await asyncio.sleep(0.1)
         self.assertNotIn(b.name, text)
+
+    async def test_the_uninstaller_can_leave_with_just_the_key(self):
+        b = await self.joined()
+        await relay_link.leave_with_key(BASE, b.link.key)
+        _, text = await call("ListBoxes", {})
+        self.assertNotIn(b.name, text)
+
+    async def test_chrome_follows_what_the_pc_reports(self):
+        b = Box(rand_name(), chrome=True)
+        self.boxes.append(b)
+        b.chrome_at_join = False
+        await b.start()
+        _, body = await browser("GET", "/gate/status")
+        self.assertIn(b.name, [x["name"] for x in body["boxes"]])
 
     async def test_box_leaves_when_its_window_closes(self):
         proc = await asyncio.create_subprocess_exec("sleep", "3")

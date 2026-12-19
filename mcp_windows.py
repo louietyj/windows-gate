@@ -37,7 +37,7 @@ def add_args(ap):
     ap.add_argument("--hold", type=int, default=140, help="seconds to hold a call while asking (claude.ai gives up at 180)")
     ap.add_argument("--idle", type=int, default=15 * 60)
     ap.add_argument("--cap", type=int, default=60 * 60)
-    ap.add_argument("--uvx", default=shutil.which("uvx") or "uvx", help="uvx to run windows-mcp with (join.ps1 passes its own)")
+    ap.add_argument("--uvx", default=shutil.which("uvx") or "uvx", help="uvx to run windows-mcp with (the installed app uses its own)")
 
 
 def port(args):

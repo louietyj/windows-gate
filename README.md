@@ -21,34 +21,31 @@ Each backend has its own listener, credential and grant rules, and a grant works
 
 ## Boxes
 
-A box is a name, a lifetime and a Chrome setting, all chosen when it joins. Every box runs the same `gate.py`.
-
-| Lifetime | `--lifetime` | Leaves the gate |
-|---|---|---|
-| Until its window closes | `close` | when the PowerShell window that started it closes (`--parent-pid`) |
-| Until idle | `idle:2h` | after that long without a call |
-| For a while | `12h` | that long after it joined |
-| Forever | `forever` | only when removed; its key is saved and a logon task starts it |
-
-Only a `forever` box keeps state on disk (`%LOCALAPPDATA%\windows-gate\<name>\`, or `--data-dir`). Any other box keeps its keys in a temp folder deleted at exit, takes free ports, and leaves any other gate on the PC alone. Both ends enforce the lifetime: the box exits by itself, and the hub drops it.
+A box is a PC running Windows Gate, under a name chosen when it joins. Every box runs the same `gate.py`.
 
 **There is no default box.** `RequestGrant` requires `box`, and the Chrome tier needs `--box`. A grant id carries its box (`g.<box>.<random>`, Chrome requests `r.<box>.<random>`), so the hub routes every later call by it, and the box still checks the grant itself: a grant from one box is "unknown" on another.
 
-### Joining a PC
+### Installing Windows Gate
 
 On the PC, in an ordinary PowerShell window (no admin):
 
 ```powershell
-irm https://raw.githubusercontent.com/louietyj/windows-gate/main/join.ps1 | iex
+irm https://raw.githubusercontent.com/louietyj/windows-gate/main/install.ps1 | iex
 ```
 
-[`join.ps1`](join.ps1) asks for a name, a lifetime and whether to offer Chrome. It installs a pinned uv (PyPI's Windows wheel, SHA-256 checked), fetches this repo's files at one commit, and starts the gate with `uv run --locked` against [`gate.py.lock`](gate.py.lock). The gate opens a join request and shows a code, in the console and in a window. Louie opens `gate.louietyj.me/approve` on any device, signs in, and types the code; the hub sends the box its key down the same socket. `forever` installs a `windows-gate-<name>` logon task (or a Startup shortcut where tasks need admin) instead of running in the console. `-Cleanup` removes everything it installed:
+[`install.ps1`](install.ps1) installs per user into `%LOCALAPPDATA%\Programs\WindowsGate` (a pinned uv, PyPI's Windows wheel, SHA-256 checked; this repo's app files at one commit), adds a Start menu entry "Windows Gate" and an Apps & features entry whose Uninstall runs [`uninstall.ps1`](uninstall.ps1), then opens the app. Running it again updates in place. The app ([`app.py`](app.py)) then works like ordinary desktop software:
 
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/louietyj/windows-gate/main/join.ps1))) -Cleanup
-```
+- **First launch** shows a setup window: the PC's name, whether to offer Chrome, **Start Windows Gate when I sign in** (a `Run` registry value), **Update automatically**. Then the join code: Louie opens `gate.louietyj.me/approve` on any device, signs in, and types it; the hub sends the key down the same socket. Settings and key live in `%LOCALAPPDATA%\WindowsGate`.
+- **Later launches** connect with the saved key. Opening it while it runs shows the running copy's window instead of starting another.
+- **Tray › Settings…** changes Chrome (restarts the gate), sign-in and updates. Renaming is **Leave**, then opening it again.
+- **Updates**: every 6 h (and on **Check for updates**) it compares its commit with the branch it was installed from (`app\REF`), downloads the new files, and swaps them in, but only while no grant is live, then restarts itself (`--restart`).
+- **Uninstall** tells the relay the PC is leaving, then removes the program, its data, the Start menu and sign-in entries.
 
-The script comes from GitHub, never from the Worker, so whoever controls the Cloudflare account can't change what a join runs. Louie types the code rather than picking a request from a list, so a stranger's request pending at the same time can't be approved by mistake.
+**To try it without installing:** `irm https://raw.githubusercontent.com/louietyj/windows-gate/main/run.ps1 | iex` runs it from a temp folder (uv's cache and Python included), and the PC leaves the gate when you quit it or close the window; nothing stays behind.
+
+Everything runs with `uv run --locked` against [`gate.py.lock`](gate.py.lock). The scripts and updates come from GitHub, never from the Worker, so whoever controls the Cloudflare account can't change what runs on a PC. Louie types the join code rather than picking a request from a list, so a stranger's request pending at the same time can't be approved by mistake.
+
+The hub still knows lifetimes besides "forever" and "until it quits" (`--lifetime idle:2h` or `12h` on the command line), and enforces them on both ends.
 
 `gate.louietyj.me/boxes` lists every box (name, the hostname it reports, IP, lifetime, Chrome, status, live grants) with **Remove** and **Pause**. The tray of a relay box shows its name and status, and offers **Manage all PCs…** and **Leave**.
 
@@ -154,18 +151,18 @@ The gate supervises windows-mcp (`uvx --from <git pin> windows-mcp serve --trans
 
 ## Operating it
 
-- **The laptop on the relay** (as `louietyj-pc`, since 2026-12-19): it keeps its checkout and task, and adds `--box louietyj-pc --lifetime forever --chrome --data-dir %LOCALAPPDATA%\mcp-windows-gate` to the task's command and the Start menu shortcut. The first start shows a join code; once approved, the key lives in the old data folder as `box.key`, beside `bearer.txt` and `browser-key.txt`, so `--tunnel` can keep running alongside until the switch-over.
+- **Moving a PC from the old setup** (the laptop: a git checkout plus the `mcp-windows-gate` task): run `install.ps1`. It finds `%LOCALAPPDATA%\mcp-windows-gate\box.key`, copies the key and audit log into the app's data folder with Chrome and sign-in on, removes the old task and stops the old gate. The PC stays joined under its name without a new approval. The old checkout and folder are left for Louie to delete.
 - **Tests,** on Linux, against a local copy of the Worker:
   ```bash
   cd relay && npx wrangler dev --port 8787 --var CONNECTOR_BEARER:test --var BROWSER_KEY:bk \
       --var RELAY_SECRET:rs --var DEV_OWNER:owner@example.com
+  DISPLAY=:99 uv run --python <one with tkinter> --with aiohttp --with pillow python test_app.py  # app.py, under Xvfb
   NO_PROXY=127.0.0.1 uv run --with aiohttp python test_relay.py http://127.0.0.1:8787       # relay + relay_link, fake backends
   NO_PROXY=127.0.0.1 uv run --with aiohttp python test_gate_relay.py http://127.0.0.1:8787  # the real gate's grants behind it
   ```
   `DEV_OWNER` stands in for Access and turns off the rate limit; it is never set in production.
-- **Start menu:** "Windows Gate" runs the same `uvw` command, so it starts the gate or replaces a running one.
-- **Updating.** The laptop: `git -C $env:USERPROFILE\mcp-windows-gate pull`, then "Windows Gate" from the Start menu. A PC that joined with `join.ps1`: run the join line again with the same name and lifetime; it fetches `main`, finds its saved key (no new code to approve), and restarts the gate. Relay changes need neither: they deploy from `relay/` with `wrangler deploy`.
-- **Restart:** `Stop-ScheduledTask mcp-windows-gate; Start-ScheduledTask mcp-windows-gate`. Stopping kills only the `uvw` launcher and leaves the gate running, so each new gate terminates the previous one itself. It identifies it from `gate.pid`, which stores PID plus creation time, so a recycled PID can't match.
+- **Updating:** installed PCs update themselves (or tray › Check for updates; or run `install.ps1` again). Relay changes deploy from `relay/` with `wrangler deploy` and need nothing on the PCs.
+- **Restart:** the app restarts with `--restart`, which replaces the running copy instead of showing it. Each new gate terminates the previous one itself, identified from `gate.pid` (PID plus creation time, so a recycled PID can't match).
 - **Rotate the bearer:** delete `bearer.txt`, restart, then paste the new token into the connector. For the browser key, delete `browser-key.txt`, restart, then update the skill's `windows.json` and re-upload the zip.
 - **Test copy beside the live one:** `uv run --script gate.py --port 9341 --hold 10 --no-replace --only mcp-windows`, with no `--tunnel`. The pinchtab backend's ports are fixed, so test it with the live gate stopped, or with `--only pinchtab` while the live one is down.
 - **Hand-probe:** POST to `/mcp` with `Authorization: Bearer …`, `Accept: application/json, text/event-stream`, `Mcp-Protocol-Version: 2026-07-28`, `Mcp-Method` (and `Mcp-Name` for calls), and `params._meta` carrying `io.modelcontextprotocol/protocolVersion`, `clientInfo` and `clientCapabilities`. A no-grant call should come back at once with "No valid grant".

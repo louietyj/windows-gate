@@ -473,7 +473,9 @@ export class Hub extends DurableObject {
         if (!row) return;
         const info = { ...this.info(row), version: String(m.version || "").slice(0, 40), backends: m.backends || [] };
         const hostname = String(m.hostname || row.hostname || "").slice(0, 63);
-        this.sql.exec("UPDATE boxes SET info = ?, hostname = ? WHERE name = ?", JSON.stringify(info), hostname, att.name);
+        // Chrome is the PC's own setting (Settings…), so its report wins over the join request.
+        const chrome = Array.isArray(m.backends) && m.backends.includes("chrome") ? 1 : 0;
+        this.sql.exec("UPDATE boxes SET info = ?, hostname = ?, chrome = ? WHERE name = ?", JSON.stringify(info), hostname, chrome, att.name);
         if (Array.isArray(m.tools) && m.tools.length) this.kvSet("tools", JSON.stringify(m.tools));
         return;
       }
@@ -612,8 +614,9 @@ export class Hub extends DurableObject {
       "",
       "To use one, call RequestGrant with `box` set to its name. There is no default PC: if it",
       "isn't clear which one Louie means, ask him.",
-      `To add a PC, Louie pastes this into PowerShell on it, then approves it at ${this.env.PUBLIC_ORIGIN}/approve:`,
-      `  irm ${this.env.JOIN_URL} | iex`,
+      "To add a PC, Louie installs Windows Gate on it from PowerShell (or uses run.ps1 to try it without",
+      `installing), then approves the code it shows at ${this.env.PUBLIC_ORIGIN}/approve:`,
+      `  irm ${this.env.INSTALL_URL} | iex`,
     ]
       .filter((l, i, a) => l !== "" || a[i - 1] !== "")
       .join("\n");

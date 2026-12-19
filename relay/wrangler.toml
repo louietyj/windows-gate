@@ -11,7 +11,7 @@ routes = [{ pattern = "gate.louietyj.me", custom_domain = true }]
 # approve and boxes pages accept, besides Access's own policy).
 [vars]
 PUBLIC_ORIGIN = "https://gate.louietyj.me"
-JOIN_URL = "https://raw.githubusercontent.com/louietyj/windows-gate/main/join.ps1"
+INSTALL_URL = "https://raw.githubusercontent.com/louietyj/windows-gate/main/install.ps1"
 ACCESS_TEAM = "louietyj.cloudflareaccess.com"
 
 [[durable_objects.bindings]]
