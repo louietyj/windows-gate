@@ -1,18 +1,12 @@
-"""The box's link to the relay (relay/worker.js): it takes cloudflared's place.
-
-The gate dials out to the hub over a WebSocket, so no PC needs a tunnel or an open
-port. A PC without a key first joins: the hub hands it a code, Louie approves the
-code at /approve, and the hub sends the key back down the same socket. After that
-the hub sends requests as frames, and the link replays each one into the backend's
-own loopback listener, exactly as cloudflared did, then streams the answer back:
+"""The box's link to the relay (relay/worker.js), in cloudflared's place: it dials out,
+joins once with a code Louie approves, then replays each relayed request into the
+backend's loopback listener and streams the answer back.
 
     {"t": "req", "id", "backend", "method", "path", "headers"}   then body chunks, then {"t": "end", "id"}
     {"t": "res", "id", "status", "headers"}                      then body chunks, then {"t": "end", "id"}
 
-Body chunks are binary frames: a 4-byte big-endian id, then up to 1 MiB of bytes.
-The hub never parses a body, and neither does this link.
-
-This module imports nothing from the gate, so it runs (and is tested) anywhere.
+A body chunk is a binary frame: a 4-byte big-endian id, then up to 1 MiB.
+Imports nothing from the gate, so it runs (and is tested) on Linux too.
 """
 import asyncio
 import ctypes
@@ -65,15 +59,17 @@ def parse_lifetime(text):
     return f"{m.group(1) or 'for'}:{secs}"
 
 
+def span(secs):
+    return f"{secs // 3600} h" if secs % 3600 == 0 else f"{secs // 60} min"
+
+
 def describe_lifetime(lt):
     if lt == "close":
         return "until this window closes"
     if lt == "forever":
         return "forever (starts at logon)"
     kind, secs = lt.split(":")
-    secs = int(secs)
-    span = f"{secs // 3600} h" if secs % 3600 == 0 else f"{secs // 60} min"
-    return f"until {span} idle" if kind == "idle" else f"for {span}"
+    return f"until {span(int(secs))} idle" if kind == "idle" else f"for {span(int(secs))}"
 
 
 def pid_alive(pid):
@@ -111,8 +107,7 @@ def parse_rpc_body(ctype, body):
 class RelayLink:
     def __init__(self, url, box, lifetime, locals_, *, chrome=False, key_file=None, parent_pid=None,
                  hostname="", version="", on_code=None, on_status=None, on_pause=None, state=None):
-        self.url = url.rstrip("/")
-        self.ws_url = re.sub(r"^http", "ws", self.url)
+        self.ws_url = re.sub(r"^http", "ws", url.rstrip("/"))
         self.box, self.lifetime, self.locals = box, lifetime, locals_
         self.chrome, self.key_file, self.parent_pid = chrome, key_file, parent_pid
         self.hostname, self.version = hostname, version
@@ -245,10 +240,10 @@ class RelayLink:
                 raise Ended("its window was closed")
             if kind == "idle" and now - self.last_request > int(secs):
                 await self._leave()
-                raise Ended(f"no calls for {describe_lifetime(self.lifetime)[6:]}")
+                raise Ended(f"no calls for {span(int(secs))}")
             if kind == "for" and now - self.started > int(secs):
                 await self._leave()
-                raise Ended(f"it stayed {describe_lifetime(self.lifetime)[4:]}")
+                raise Ended(f"it stayed {span(int(secs))}")
 
     async def _leave(self):
         if self.ws is not None and not self.ws.closed:
@@ -331,7 +326,7 @@ class RelayLink:
         if local is None:
             await self.send_json(ws, {"t": "abort", "id": rid, "error": f"this PC has no {req['backend']} backend"})
             return
-        headers = {k: v for k, v in req["headers"].items() if k.lower() not in HOP}
+        headers = {k: v for k, v in req["headers"].items() if k.lower() not in HOP | {local.header.lower()}}
         headers[local.header] = local.value
         body = b"".join(req["body"]) or None
         started = False
@@ -352,14 +347,14 @@ class RelayLink:
                 await self.send_json(ws, {"t": "abort", "id": rid, "error": f"the PC could not answer: {e}"})
 
     async def refresh_tools(self, ws):
-        """The backend's own (already patched) tools/list, for the hub's cache. windows-mcp
-        may still be starting, so this retries for a while."""
+        """The backend's patched tools/list, for the hub's cache. Retries for ~10 min: a
+        first run downloads Python 3.14 and windows-mcp before it answers."""
         local = self.locals["mcp"]
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": MCP_META}}
         headers = {local.header: local.value, "Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream", "Mcp-Protocol-Version": "2026-07-28",
                    "Mcp-Method": "tools/list"}
-        for _ in range(90):
+        for _ in range(300):
             try:
                 async with self.http.post(f"http://127.0.0.1:{local.port}/mcp", json=body, headers=headers,
                                           timeout=aiohttp.ClientTimeout(total=20)) as r:

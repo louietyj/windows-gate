@@ -37,8 +37,8 @@ def rand_name(prefix="t"):
 class FakeBox:
     """The gate's two listeners, reduced to what the relay needs to show."""
 
-    TOOLS = [{"name": "RequestGrant", "inputSchema": {"type": "object", "properties": {"purpose": {"type": "string"}},
-                                                      "required": ["purpose"]}},
+    TOOLS = [{"name": "RequestGrant", "inputSchema": {"type": "object", "properties": {
+                 "purpose": {"type": "string"}, "box": {"type": "string"}}, "required": ["purpose", "box"]}},
              {"name": "Screenshot", "inputSchema": {"type": "object", "properties": {"_grant": {"type": "string"}}}}]
 
     async def start(self):

@@ -1,11 +1,6 @@
-// windows-gate relay: one address (gate.louietyj.me) for every PC ("box") that runs the gate.
-//
-// Each box's gate dials out to the hub (one Durable Object) over a WebSocket and
-// replays what the hub sends it into its own local listeners. The claude.ai
-// connector (/mcp) and the sandbox's Chrome tier (/browser/*) talk only to this
-// Worker. Joining a box needs Louie's approval at /approve, behind Cloudflare
-// Access; using one needs a grant, which only Louie's click on that box creates.
-// The hub routes and authenticates; it never creates a grant.
+// windows-gate relay: every PC ("box") running the gate dials out to the hub, and
+// the connector and the sandbox reach all of them here. The hub routes and
+// authenticates; only Louie's click on a box creates a grant (see the README).
 import { DurableObject } from "cloudflare:workers";
 
 const SERVER_INFO = { name: "windows-gate", title: "Windows PCs (gate)", version: "2" };
@@ -44,7 +39,7 @@ const BOX_PROP = {
   description: "Required. The name of the PC to ask, as ListBoxes shows it. There is no default PC.",
 };
 
-// Used only until a box has sent its own tool list: enough to ask for a grant.
+// Until a box has sent its own tool list.
 const FALLBACK_TOOLS = [
   {
     name: "RequestGrant",
@@ -102,9 +97,8 @@ async function hmac(secret, message) {
   return b64url(new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(message))).slice(0, 16));
 }
 
-// A box key is "wgb1.<name>.<random>.<mac>": the front door checks the MAC without
-// state, so junk never wakes the hub; the hub checks the key's hash, so a removed
-// box's key stops working.
+// "wgb1.<name>.<random>.<mac>": the front door checks the MAC, so junk never wakes
+// the hub; the hub checks the key's hash, so a removed box's key stops working.
 async function mintBoxKey(env, name) {
   const body = `wgb1.${name}.${b64url(randomBytes(24))}`;
   return `${body}.${await hmac(env.RELAY_SECRET, body)}`;
@@ -191,8 +185,7 @@ async function accessCerts(env) {
   return out;
 }
 
-// Access already blocks anyone else at the edge; this checks its token as well, so a
-// misconfigured Access application can't open the pages.
+// Checked here too, so a misconfigured Access application can't open the pages.
 async function accessEmail(request, env) {
   if (env.DEV_OWNER) return env.DEV_OWNER; // `wrangler dev` tests only; never set in wrangler.toml
   const jwt = request.headers.get("Cf-Access-Jwt-Assertion");
@@ -239,18 +232,14 @@ export default {
     if (p === "/") return new Response("windows-gate relay\n");
 
     if (p === "/mcp") {
-      if (!(await sameSecret(bearer(request), env.CONNECTOR_BEARER))) {
-        await limited(env, request);
+      if (!(await sameSecret(bearer(request), env.CONNECTOR_BEARER)))
         return new Response("unauthorized", { status: 401, headers: { "WWW-Authenticate": 'Bearer realm="windows-gate"' } });
-      }
       return pass();
     }
 
     if (p.startsWith("/browser/")) {
-      if (!(await sameSecret(request.headers.get("X-Gate-Key"), env.BROWSER_KEY))) {
-        await limited(env, request);
+      if (!(await sameSecret(request.headers.get("X-Gate-Key"), env.BROWSER_KEY)))
         return json({ code: "bad_key", message: "missing or wrong X-Gate-Key" }, 401);
-      }
       return pass();
     }
 
@@ -258,10 +247,8 @@ export default {
       if (request.headers.get("Upgrade") !== "websocket") return new Response("expected a WebSocket", { status: 426 });
       if (p === "/box/connect") {
         const a = request.headers.get("Authorization") || "";
-        if (!(await boxKeyName(env, a.startsWith("Box ") ? a.slice(4).trim() : ""))) {
-          await limited(env, request);
+        if (!(await boxKeyName(env, a.startsWith("Box ") ? a.slice(4).trim() : "")))
           return new Response("bad box key", { status: 403 });
-        }
       } else if (await limited(env, request)) {
         return new Response("too many join requests from this address; wait a minute", { status: 429 });
       }
@@ -269,11 +256,10 @@ export default {
     }
 
     if (p === "/approve" || p.startsWith("/approve/") || p === "/boxes" || p.startsWith("/boxes/")) {
-      const email = await accessEmail(request, env);
-      if (!email) return new Response("Sign in through Cloudflare Access to use this page.", { status: 403 });
+      if (!(await accessEmail(request, env)))
+        return new Response("Sign in through Cloudflare Access to use this page.", { status: 403 });
       if (request.method === "POST" && request.headers.get("Origin") !== url.origin)
         return new Response("cross-site form post refused", { status: 403 });
-      headers.set("X-Gate-Owner", email);
       return pass();
     }
 
@@ -290,13 +276,13 @@ export class Hub extends DurableObject {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS boxes (
       name TEXT PRIMARY KEY, key_hash TEXT NOT NULL, hostname TEXT, ip TEXT, place TEXT,
       lifetime TEXT NOT NULL, chrome INTEGER NOT NULL, created INTEGER NOT NULL,
-      last_seen INTEGER, disconnected INTEGER, last_activity INTEGER, ends INTEGER, info TEXT)`);
+      disconnected INTEGER, ends INTEGER, info TEXT)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS pending (
       code TEXT PRIMARY KEY, name TEXT NOT NULL, hostname TEXT, ip TEXT, place TEXT,
       lifetime TEXT NOT NULL, chrome INTEGER NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)`);
-    // In-flight requests, by frame id. A random start keeps ids from colliding with
-    // ones a box may still be answering from before an eviction.
+    // In-flight requests by frame id. A random start keeps a box still answering from
+    // before an eviction from matching a new request.
     this.calls = new Map();
     this.nextId = crypto.getRandomValues(new Uint32Array(1))[0];
   }
@@ -337,15 +323,11 @@ export class Hub extends DurableObject {
     this.sql.exec("INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, v);
   }
 
+  // A call pushes an idle-lifetime box's end back.
   touch(row) {
-    const now = Date.now();
-    if (row.lifetime.startsWith("idle:")) {
-      const ends = now + Number(row.lifetime.slice(5)) * 1000;
-      this.sql.exec("UPDATE boxes SET last_activity = ?, ends = ? WHERE name = ?", now, ends, row.name);
-      this.reschedule();
-    } else {
-      this.sql.exec("UPDATE boxes SET last_activity = ? WHERE name = ?", now, row.name);
-    }
+    if (!row.lifetime.startsWith("idle:")) return;
+    this.sql.exec("UPDATE boxes SET ends = ? WHERE name = ?", Date.now() + Number(row.lifetime.slice(5)) * 1000, row.name);
+    this.reschedule();
   }
 
   reschedule() {
@@ -460,8 +442,7 @@ export class Hub extends DurableObject {
     this.ctx.acceptWebSocket(server, [`box:${name}`]);
     server.serializeAttachment({ kind: "box", name, since: Date.now() });
     const { ip, place } = this.where(request);
-    const now = Date.now();
-    this.sql.exec("UPDATE boxes SET last_seen = ?, disconnected = NULL, ip = ?, place = ? WHERE name = ?", now, ip, place, name);
+    this.sql.exec("UPDATE boxes SET disconnected = NULL, ip = ?, place = ? WHERE name = ?", ip, place, name);
     server.send(JSON.stringify({ t: "welcome", name, lifetime: row.lifetime, ends: row.ends, chrome: !!row.chrome }));
     this.reschedule();
     return new Response(null, { status: 101, webSocket: client });
@@ -580,7 +561,7 @@ export class Hub extends DurableObject {
         ws.send(frame);
       }
       ws.send(JSON.stringify({ t: "end", id }));
-    } catch (e) {
+    } catch {
       this.fail(id, call, `the PC "${name}" went offline`);
     }
     request.signal?.addEventListener?.("abort", () => {
@@ -609,7 +590,7 @@ export class Hub extends DurableObject {
     const rows = this.boxes();
     const lines = rows.map((b) => {
       const online = this.socket(b.name)
-        ? "online "
+        ? "online"
         : b.disconnected
           ? `offline since ${hhmm(b.disconnected)}`
           : "offline";
@@ -648,20 +629,14 @@ export class Hub extends DurableObject {
 
   // --- /mcp
 
+  // A box's list is already patched by mcp_windows.py, RequestGrant's `box` included.
   toolList() {
     let tools = FALLBACK_TOOLS;
     try {
       const cached = JSON.parse(this.kvGet("tools") || "null");
       if (Array.isArray(cached) && cached.length) tools = cached;
     } catch {}
-    tools = tools.map((t) => {
-      if (t.name !== "RequestGrant") return t;
-      const schema = structuredClone(t.inputSchema || { type: "object" });
-      schema.properties = { ...(schema.properties || {}), box: BOX_PROP };
-      schema.required = [...new Set([...(schema.required || []), "box"])];
-      return { ...t, inputSchema: schema };
-    });
-    return [LIST_BOXES, ...tools.filter((t) => t.name !== "ListBoxes")];
+    return [LIST_BOXES, ...tools];
   }
 
   async mcp(request) {
@@ -853,7 +828,7 @@ nav a{margin-right:1rem}</style></head><body><nav><a href="/approve">Approve a P
         this.reschedule();
         return this.page("Denied", `<p>The PC was not joined.</p>`);
       }
-      let name = String(form.get("as") || "");
+      const name = String(form.get("as") || "");
       if (!NAME_RE.test(name)) return this.page("Not joined", `<p>Bad name.</p>`);
       if (this.box(name)) {
         if (form.get("replace") === "1" && name === p.name) this.endBox(name, "replaced by a new join of the same name");
@@ -861,14 +836,11 @@ nav a{margin-right:1rem}</style></head><body><nav><a href="/approve">Approve a P
       }
       const key = await mintBoxKey(this.env, name);
       const now = Date.now();
-      const ends = p.lifetime.startsWith("for:")
-        ? now + Number(p.lifetime.slice(4)) * 1000
-        : p.lifetime.startsWith("idle:")
-          ? now + Number(p.lifetime.slice(5)) * 1000
-          : null;
+      const secs = Number(p.lifetime.split(":")[1]); // idle and for both start counting now
+      const ends = secs ? now + secs * 1000 : null;
       this.sql.exec(
-        "INSERT INTO boxes (name, key_hash, hostname, ip, place, lifetime, chrome, created, last_activity, ends) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        name, await sha256hex(key), p.hostname, p.ip, p.place, p.lifetime, p.chrome, now, now, ends,
+        "INSERT INTO boxes (name, key_hash, hostname, ip, place, lifetime, chrome, created, ends) VALUES (?,?,?,?,?,?,?,?,?)",
+        name, await sha256hex(key), p.hostname, p.ip, p.place, p.lifetime, p.chrome, now, ends,
       );
       try {
         ws.send(JSON.stringify({ t: "key", name, key, lifetime: p.lifetime, ends }));
@@ -928,6 +900,6 @@ ${online ? `<form method="post" action="/boxes/pause"><input type="hidden" name=
       rows
         ? `<table><tr><th>Name</th><th>Windows</th><th>IP</th><th>Stays</th><th>Chrome</th><th>Status</th><th>Grants</th><th></th></tr>${rows}</table>`
         : `<p>No PCs are joined.</p>`,
-    ) ;
+    );
   }
 }
