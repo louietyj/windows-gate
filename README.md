@@ -2,19 +2,55 @@
 
 (Formerly mcp-windows-gate. The local folder, the scheduled task and the data directory still carry that name.)
 
-One approval gate on Louie's laptop for everything cloud Claude may do on it, with a backend per thing it guards:
+One approval gate on each of Louie's Windows PCs for everything cloud Claude may do on it, with a backend per thing it guards:
 
 - **PC control** ([`mcp_windows.py`](mcp_windows.py)): [windows-mcp](https://github.com/CursorTouch/Windows-MCP), as claude.ai's `mcp-windows` custom connector.
 - **Chrome** ([`pinchtab_windows.py`](pinchtab_windows.py)): a [pinchtab](https://github.com/louietyj/pinchtab) bridge attached to his real Chrome, for the web-browser skill's `pinchtab-windows` tier.
 
-[`gate.py`](gate.py) is what they share: the grants, the approval dialog, the tray icon and its window, the audit log, and the supervised children (windows-mcp, the bridge, cloudflared).
+[`gate.py`](gate.py) is what they share: the grants, the approval dialog, the tray icon and its window, the audit log, and the supervised children (windows-mcp, the bridge, and cloudflared for the old tunnel path).
+
+Every PC running the gate is a **box** of one relay, a Cloudflare Worker at `gate.louietyj.me` ([`relay/`](relay/)). Each box dials out to it ([`relay_link.py`](relay_link.py)), so no PC needs a tunnel or an open port, and Claude reaches every box through the one connector:
 
 ```
-claude.ai connector --Bearer--------> mcp-windows.louietyj.me --cloudflared--> :9340  --> windows-mcp (loopback, random port, per-run key)
-sandbox pinchtab-windows --X-Gate-Key--> browser.louietyj.me --+              :19870 --> pinchtab bridge :19877 --> Chrome
+claude.ai connector --Bearer------> gate.louietyj.me/mcp       --+
+sandbox pinchtab-windows --X-Gate-Key--> gate.louietyj.me/browser --+--> hub (Durable Object) <--WebSocket-- relay_link --> :9340  --> windows-mcp (loopback, random port, per-run key)
+Louie's browser --Cloudflare Access--> /approve, /boxes          --+                         (one per box)        --> :19870 --> pinchtab bridge :19877 --> Chrome
 ```
 
-Each backend has its own listener, credential and grant rules, and a grant works only on the backend that issued it. One tunnel serves both hostnames (`cloudflared.yml`, written at start).
+Each backend has its own listener, credential and grant rules, and a grant works only on the backend, and the box, that issued it. The old path, a named cloudflared tunnel to the laptop's two listeners (`--tunnel`), still works beside the relay or alone.
+
+## Boxes
+
+A box is a name, a lifetime and a Chrome setting, all chosen when it joins. Every box runs the same `gate.py`.
+
+| Lifetime | `--lifetime` | Leaves the gate |
+|---|---|---|
+| Until its window closes | `close` | when the PowerShell window that started it closes (`--parent-pid`) |
+| Until idle | `idle:2h` | after that long without a call |
+| For a while | `12h` | that long after it joined |
+| Forever | `forever` | only when removed; its key is saved and a logon task starts it |
+
+Only a `forever` box keeps state on disk (`%LOCALAPPDATA%\windows-gate\<name>\`, or `--data-dir`). Any other box keeps its keys in a temp folder deleted at exit, takes free ports, and leaves any other gate on the PC alone. Both ends enforce the lifetime: the box exits by itself, and the hub drops it.
+
+**There is no default box.** `RequestGrant` requires `box`, and the Chrome tier needs `--box`. A grant id carries its box (`g.<box>.<random>`, Chrome requests `r.<box>.<random>`), so the hub routes every later call by it, and the box still checks the grant itself: a grant from one box is "unknown" on another.
+
+### Joining a PC
+
+On the PC, in an ordinary PowerShell window (no admin):
+
+```powershell
+irm https://raw.githubusercontent.com/louietyj/windows-gate/main/join.ps1 | iex
+```
+
+[`join.ps1`](join.ps1) asks for a name, a lifetime and whether to offer Chrome. It installs a pinned uv (PyPI's Windows wheel, SHA-256 checked), fetches this repo's files at one commit, and starts the gate with `uv run --locked` against [`gate.py.lock`](gate.py.lock). The gate opens a join request and shows a code, in the console and in a window. Louie opens `gate.louietyj.me/approve` on any device, signs in, and types the code; the hub sends the box its key down the same socket. `forever` installs a `windows-gate-<name>` logon task (or a Startup shortcut where tasks need admin) instead of running in the console. `-Cleanup` removes everything it installed:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/louietyj/windows-gate/main/join.ps1))) -Cleanup
+```
+
+The script comes from GitHub, never from the Worker, so whoever controls the Cloudflare account can't change what a join runs. Louie types the code rather than picking a request from a list, so a stranger's request pending at the same time can't be approved by mistake.
+
+`gate.louietyj.me/boxes` lists every box (name, the hostname it reports, IP, lifetime, Chrome, status, live grants) with **Remove** and **Pause**. The tray of a relay box shows its name and status, and offers **Manage all PCs…** and **Leave**.
 
 ## The tray icon and window
 
@@ -23,8 +59,9 @@ The "G" icon is grey with no grants, green with live ones and red when paused. I
 - **Revoke** one or all.
 - **Pause**, which refuses every request *and* every call on a live grant. Pausing also detaches the bridge from Chrome.
 - **Detach from Chrome**.
-- **Copy** each backend's credential.
+- **Copy** each backend's credential, when it runs the old tunnel path.
 - Open the audit log or the data folder.
+- On a relay box: its name and link status, **Manage all PCs…** and **Leave**.
 
 The window also shows recent activity across both backends.
 
@@ -32,7 +69,7 @@ The window also shows recent activity across both backends.
 
 The bearer token only lets a caller talk to the gate. Running a tool needs a **grant**, and only Louie's click creates one:
 
-- The gate rewrites `tools/list`. It adds a `RequestGrant(purpose)` tool, gives every windows-mcp tool a **required** `_grant` argument, and adds `ReleaseGrant`. It strips `_grant` before forwarding a call.
+- The gate rewrites `tools/list`. It adds a `RequestGrant(purpose)` tool (on a relay box, `RequestGrant(purpose, box)`), gives every windows-mcp tool a **required** `_grant` argument, and adds `ReleaseGrant`. It strips `_grant` and `box` before forwarding a call, and refuses one whose `box` names another PC.
 - `RequestGrant` pops a topmost Tk dialog showing the stated purpose and the caller IP, and holds the call for up to 140 s. **Allow** returns the grant ID as the whole tool result.
 - Any other call without a live grant fails at once with "call RequestGrant first", so dialogs only ever come from explicit requests.
 - A grant lapses after 15 min without a call or 1 h total. Grants live only in memory, so a gate restart revokes them all. The tray icon lists them, and offers Revoke, Revoke all and Pause.
@@ -52,6 +89,26 @@ The sandbox's `pinchtab-windows` shim (claude-skills `web-browser/setup.sh`) sen
 - **The bridge binary** is `pinchtab-windows-amd64.exe` from the fork's latest release, checked at start and daily. The sandbox installs the Linux build of the same release, and `grant --wait` warns when the versions differ. `--pinchtab-bin <exe>` runs a local build.
 - **The `/json/version` shim on :19871:** Chrome's chrome://inspect debugging mode 404s `/json/*`, which pinchtab needs. The shim answers that itself and splices everything else through to Chrome, re-reading `DevToolsActivePort` on every connection.
 
+## How the relay works
+
+[`relay/worker.js`](relay/worker.js) is a front door plus one Durable Object, the hub, which holds every box's WebSocket with the hibernation API (an idle socket costs nothing).
+
+| Who | Route | Credential, checked in the front door |
+|---|---|---|
+| claude.ai connector | `POST /mcp` | `CONNECTOR_BEARER` |
+| sandbox `pinchtab-windows` | `/browser/*` | `X-Gate-Key: BROWSER_KEY` |
+| Louie | `/approve`, `/boxes` | Cloudflare Access (only his address), and the Worker checks Access's JWT and the email again |
+| a joining PC | `wss /box/enroll` | none; at most 5 pending, 10 min each, rate-limited per IP |
+| a box | `wss /box/connect` | `Box wgb1.<name>.<random>.<mac>`: the MAC (keyed by `RELAY_SECRET`) is checked without waking the hub, the key's hash by the hub, so a removed box's key stops working |
+
+Only Louie's sign-in creates a box, and only his click on a box creates a grant for it; the hub routes and authenticates but never creates a grant. A new connection with a box's key replaces the old one at once (after sleep, the old one may be half-open).
+
+**MCP.** The hub answers `server/discover`, `initialize`, `ping` and `tools/list` itself, so the connector works with no box online: `tools/list` is the last list a box sent in its hello (already patched by `mcp_windows.py`), plus `ListBoxes`. `RequestGrant` is routed by its `box` argument, every other call by its grant's prefix. Every result the hub builds carries `resultType`.
+
+**Frames.** The hub sends a request as a JSON header frame (`{t: "req", id, backend, method, path, headers}`), binary body chunks (4-byte id, then up to 1 MiB) and an end frame; the box answers the same way with `{t: "res", id, status, headers}`. `relay_link.py` replays each request into the backend's loopback listener, swapping in that backend's own credential, exactly as cloudflared did. Neither end parses a body, so a multi-MB screenshot passes through untouched and the free plan's 10 ms CPU limit is out of reach. A box that dies mid-answer makes the hub abort the HTTP response, never end it cleanly. The hub never retries: a call cut off by an eviction may have run, and the error says to check before retrying. Requests over 16 MiB are refused.
+
+**Lifetimes.** Hub alarms drop a box whose `ends` has passed, and a `close` box 2 minutes after it disconnects. **Remove** sends the box an `ended` frame: it revokes its grants, deletes a saved key, and exits.
+
 ## Why it's built this way
 
 Measured against claude.ai (Cowork) on 2026-10-09:
@@ -68,10 +125,23 @@ Measured against claude.ai (Cowork) on 2026-10-09:
 - **Guards down.** Every windows-mcp tool is exposed, including PowerShell, Registry and FileSystem. There's no per-tool approval and no IP allowlist.
 - **claude.ai's own per-tool approval is set to "always allow".** The Windows dialog replaces it.
 - **`Snapshot` is denied in the connector, not in the gate.** It walks the UI Automation tree of every window it touches, which freezes the laptop. `region` and `display` only narrow *which* windows get walked, and each one is still walked in full (`windows_mcp/desktop/service.py` in 0.8.7). Use `Screenshot` and coordinate clicks instead, and the pinchtab path for anything in Chrome.
-- **windows-mcp runs with `--no-control`, from a git pin.** Its control gate rejects every call with `USER_CONTROL` until 10 s after the last real mouse or key event, and some wireless receivers keep resetting that (windows-mcp #498). `--no-control` (#458) isn't in PyPI 0.8.8 (#475), so `WINDOWS_MCP_SRC` pins `e44cfb7` of main; go back to a PyPI pin once a newer release ships. The cost: Claude's input no longer yields when Louie touches the mouse.
+- **windows-mcp runs with `--no-control`.** Its control gate rejects every call with `USER_CONTROL` until 10 s after the last real mouse or key event, and some wireless receivers keep resetting that (windows-mcp #498). `--no-control` (#458) first shipped on PyPI in 0.9.1, so `WINDOWS_MCP_SRC` pins `windows-mcp==0.9.1` (it wants Python 3.14, which uvx fetches) and no box needs git. Before that it was the git pin `e44cfb7`. The cost: Claude's input no longer yields when Louie touches the mouse.
+- **No default box.** A call that names no PC fails with the list of PCs. Guessing would send PowerShell to whichever PC happened to be online.
 - **Stronger binding, if ever wanted.** A sandbox-side client that generates a per-conversation signing key, registers it through the dialog, and signs every request. Connectors can't do this, since they can't run client-side code; it would mean the sandbox's `lmcps` route instead.
 
-## Deployment on this machine
+## The relay's deployment
+
+| Piece | Where |
+|---|---|
+| Worker | `windows-gate`, custom domain `gate.louietyj.me`, deployed from `relay/` with `npx wrangler deploy` (Cloudflare token: dot-claude's `secrets/cloudflare.env`) |
+| Secrets | `CONNECTOR_BEARER`, `BROWSER_KEY`, `RELAY_SECRET`, `ACCESS_AUD`, `OWNER_EMAIL`, set with `wrangler secret bulk`; the copy is `relay/secrets.env`, gitignored, snapshotted in cfs at `/_devfiles/windows-gate/relay/secrets.env` |
+| Access | Application "windows-gate: approve and manage PCs" on `gate.louietyj.me/approve` and `/boxes`, policy "Louie only", one-time PIN login, 24 h sessions |
+| Connector | claude.ai → `mcp-windows`, URL `https://gate.louietyj.me/mcp`, bearer `CONNECTOR_BEARER` |
+| Skill | claude-skills `web-browser/windows.json`: host `gate.louietyj.me/browser`, key `BROWSER_KEY` |
+
+**Rotate** a secret by changing it in `secrets.env`, re-running `wrangler secret bulk`, and updating its one consumer (the connector, or the skill zip). Rotating `RELAY_SECRET` disconnects every box: each must join again.
+
+## The laptop's deployment
 
 | Piece | Where |
 |---|---|
@@ -85,6 +155,15 @@ The gate supervises windows-mcp (`uvx --from <git pin> windows-mcp serve --trans
 
 ## Operating it
 
+- **The laptop on the relay:** it keeps its checkout and task, and adds `--box laptop --lifetime forever --chrome --data-dir %LOCALAPPDATA%\mcp-windows-gate` to the task's command. The first start shows a join code; once approved, the key lives in the old data folder as `box.key`, beside `bearer.txt` and `browser-key.txt`, so `--tunnel` can keep running alongside until the switch-over.
+- **Tests,** on Linux, against a local copy of the Worker:
+  ```bash
+  cd relay && npx wrangler dev --port 8787 --var CONNECTOR_BEARER:test --var BROWSER_KEY:bk \
+      --var RELAY_SECRET:rs --var DEV_OWNER:owner@example.com
+  NO_PROXY=127.0.0.1 uv run --with aiohttp python test_relay.py http://127.0.0.1:8787       # relay + relay_link, fake backends
+  NO_PROXY=127.0.0.1 uv run --with aiohttp python test_gate_relay.py http://127.0.0.1:8787  # the real gate's grants behind it
+  ```
+  `DEV_OWNER` stands in for Access and turns off the rate limit; it is never set in production.
 - **Start menu:** "Windows Gate" runs the same `uvw` command, so it starts the gate or replaces a running one.
 - **Restart:** `Stop-ScheduledTask mcp-windows-gate; Start-ScheduledTask mcp-windows-gate`. Stopping kills only the `uvw` launcher and leaves the gate running, so each new gate terminates the previous one itself. It identifies it from `gate.pid`, which stores PID plus creation time, so a recycled PID can't match.
 - **Rotate the bearer:** delete `bearer.txt`, restart, then paste the new token into the connector. For the browser key, delete `browser-key.txt`, restart, then update the skill's `windows.json` and re-upload the zip.

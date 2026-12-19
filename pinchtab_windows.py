@@ -7,9 +7,12 @@ Chrome with that grant as its Bearer token, which this backend swaps for the
 bridge's own token. Only pinchtab's HTTP API crosses the tunnel: carrying CDP
 itself costs a ~120 ms round trip per message, and pinchtab sends 12-40 per command.
 
-    127.0.0.1:19870  this HTTP front (grants, proxy, /active-tab, /gate/status)
-    127.0.0.1:19871  /json/version shim for Chrome's chrome://inspect debugging mode
-    127.0.0.1:19877  pinchtab bridge, from the first grant until an hour after the last
+    127.0.0.1:19870  this HTTP front (grants, proxy, /active-tab, /gate/status)   --browser-port
+    127.0.0.1:19871  /json/version shim for Chrome's chrome://inspect debugging mode  front + 1
+    127.0.0.1:19877  pinchtab bridge, from the first grant until an hour after the last  front + 7
+
+On a relay box, grant and request ids start "g.<box>." and "r.<box>.", so the hub
+can route each call to this PC.
 """
 import asyncio
 import dataclasses
@@ -27,13 +30,14 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
-from gate import DATA, audit, load_secret
+import gate
+from gate import audit, load_secret
 
 NAME = "pinchtab"
 PROTOCOL = 1
 GATE_PORT = 19870
-SHIM_PORT = 19871
-BRIDGE_PORT = 19877
+SHIM_OFFSET = 1
+BRIDGE_OFFSET = 7
 IDLE_TTL = 30 * 60
 ABSOLUTE_TTL = 4 * 60 * 60
 # Chrome asks "Allow remote debugging?" on every attach, so the bridge stays attached
@@ -49,9 +53,7 @@ RELEASE_API = "https://api.github.com/repos/louietyj/pinchtab/releases/latest"
 RELEASE_ASSET = "pinchtab-windows-amd64.exe"
 UPDATE_EVERY = 24 * 60 * 60
 
-STATE = DATA / "pinchtab"
-STATE.mkdir(exist_ok=True)
-DTAP = Path(os.environ["LOCALAPPDATA"]) / "Google/Chrome/User Data/DevToolsActivePort"
+DTAP = Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/User Data/DevToolsActivePort"
 
 # They'd stop or restart the bridge behind the gate's back (see Bridge.stop).
 BLOCKED = re.compile(r"^/(shutdown|ensure-chrome|browser/restart)(/|$)")
@@ -71,11 +73,13 @@ log = logging.getLogger("gate.pinchtab")
 
 def add_args(ap):
     ap.add_argument("--browser-host", default="browser.louietyj.me")
+    ap.add_argument("--browser-port", type=int, default=GATE_PORT,
+                    help="this backend's front; the Chrome shim and the bridge take the next ports up (+1, +7)")
     ap.add_argument("--pinchtab-bin", help="use this pinchtab.exe instead of the latest release (dev)")
 
 
 def port(args):
-    return GATE_PORT
+    return args.browser_port
 
 
 # --- pinchtab binary ---------------------------------------------------------
@@ -84,9 +88,9 @@ class Binary:
     """The fork's Windows build from releases/latest, cached per tag. The sandbox's
     setup.sh installs the Linux build of the same release, so both ends agree."""
 
-    def __init__(self, override):
+    def __init__(self, override, state):
         self.override = Path(override) if override else None
-        self.dir = STATE / "bin"
+        self.dir = state / "bin"
 
     def path(self):
         if self.override:
@@ -124,6 +128,9 @@ class JsonShim:
     needs to attach: answer it here and splice the rest to Chrome. DevToolsActivePort
     is re-read per connection, so a Chrome restart needs nothing."""
 
+    def __init__(self, port):
+        self.port = port
+
     @staticmethod
     def endpoint():
         port, path = DTAP.read_text().split()[:2]
@@ -140,7 +147,7 @@ class JsonShim:
         if path.startswith("/json"):
             payload = [] if path.startswith("/json/list") or path == "/json" else {
                 "Browser": "Chrome", "Protocol-Version": "1.3",
-                "webSocketDebuggerUrl": f"ws://127.0.0.1:{SHIM_PORT}{ws_path}"}
+                "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.port}{ws_path}"}
             body = json.dumps(payload).encode()
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                          + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
@@ -171,26 +178,27 @@ class JsonShim:
 # --- bridge ------------------------------------------------------------------
 
 class Bridge:
-    def __init__(self, binary, job):
+    def __init__(self, binary, job, port, shim_port, state):
         self.binary, self.job = binary, job
+        self.port, self.shim_port, self.state = port, shim_port, state
         self.proc = None
         self.token = None
         self.version = None
         self.lock = asyncio.Lock()
-        self.url = f"http://127.0.0.1:{BRIDGE_PORT}"
+        self.url = f"http://127.0.0.1:{port}"
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
 
     def write_config(self):
         """Guards down, as in Louie's local tier; own port and stateDir, apart from it."""
-        cfg_dir = STATE / "bridge"
+        cfg_dir = self.state / "bridge"
         cfg_dir.mkdir(parents=True, exist_ok=True)
         self.token = secrets.token_hex(24)
         guards = ["allowEvaluate", "allowMacro", "allowScreencast", "allowDownload", "allowCookies",
                   "allowNetworkIntercept", "allowUpload", "allowClipboard", "allowStateExport", "allowFileScheme"]
         cfg = {
-            "server": {"port": str(BRIDGE_PORT), "bind": "127.0.0.1", "token": self.token, "stateDir": str(cfg_dir)},
+            "server": {"port": str(self.port), "bind": "127.0.0.1", "token": self.token, "stateDir": str(cfg_dir)},
             # The default 20-tab cap evicts the least recently used tab, which here
             # would be one of Louie's: refuse new tabs instead, and only at 500.
             "instanceDefaults": {"captureAllowActivation": True, "maxTabs": 500, "tabEvictionPolicy": "reject"},
@@ -199,7 +207,7 @@ class Bridge:
                          # Private addresses too: his home network, the router's admin page.
                          "trustedResolveCIDRs": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
                                                  "169.254.0.0/16", "fc00::/7", "fe80::/10"]},
-            "multiInstance": {"instancePortStart": BRIDGE_PORT + 1, "instancePortEnd": BRIDGE_PORT + 21},
+            "multiInstance": {"instancePortStart": self.port + 1, "instancePortEnd": self.port + 21},
         }
         path = cfg_dir / "config.json"
         path.write_text(json.dumps(cfg, indent=1))
@@ -227,9 +235,9 @@ class Bridge:
             raise RuntimeError("Chrome remote debugging is off: enable it in chrome://inspect")
         cfg = self.write_config()
         _, ws_path = JsonShim.endpoint()
-        logf = open(STATE / "bridge.log", "ab")
+        logf = open(self.state / "bridge.log", "ab")
         self.proc = subprocess.Popen(
-            [str(exe), "bridge", "--cdp-attach", f"ws://127.0.0.1:{SHIM_PORT}{ws_path}", "--port", str(BRIDGE_PORT)],
+            [str(exe), "bridge", "--cdp-attach", f"ws://127.0.0.1:{self.shim_port}{ws_path}", "--port", str(self.port)],
             env={**os.environ, "PINCHTAB_CONFIG": str(cfg)}, stdout=logf, stderr=logf,
             stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
         self.job.add(self.proc.pid)
@@ -238,7 +246,7 @@ class Bridge:
         while time.monotonic() < deadline:
             await asyncio.sleep(0.5)
             if not self.alive():
-                raise RuntimeError(f"bridge exited at startup (code {self.proc.returncode}); see {STATE / 'bridge.log'}")
+                raise RuntimeError(f"bridge exited at startup (code {self.proc.returncode}); see {self.state / 'bridge.log'}")
             try:
                 async with http.get(f"{self.url}/health", headers=self.headers(),
                                     timeout=aiohttp.ClientTimeout(total=2)) as r:
@@ -311,13 +319,17 @@ def ip_of(request):
 class Backend:
     name = NAME
     label = "Chrome"
+    relay_name = "chrome"
 
     def __init__(self, core):
         self.core, self.grants, self.ui = core, core.grants, core.ui
-        self.hostname, self.port = core.args.browser_host, GATE_PORT
+        self.hostname, self.port = core.args.browser_host, core.args.browser_port
+        self.shim_port = self.port + SHIM_OFFSET
         self.key = load_secret("browser-key.txt")
-        self.binary = Binary(core.args.pinchtab_bin)
-        self.bridge = Bridge(self.binary, core.job)
+        state = gate.DATA / "pinchtab"
+        state.mkdir(exist_ok=True)
+        self.binary = Binary(core.args.pinchtab_bin, state)
+        self.bridge = Bridge(self.binary, core.job, self.port + BRIDGE_OFFSET, self.shim_port, state)
         self.requests: dict[str, Request] = {}
         self.idle_since = time.time()
         self.had_grants = False
@@ -340,7 +352,13 @@ class Backend:
         return [("Detach from Chrome", lambda: self.core.call(self.detach("louie")), self.bridge.alive)]
 
     def copies(self):
-        return [("Copy browser gate key", self.key)]
+        return [("Copy browser gate key", self.key)] if self.core.args.tunnel else []
+
+    def relay_auth(self):
+        return "X-Gate-Key", self.key
+
+    def attached(self):
+        return self.bridge.alive()
 
     # --- core hooks, called from any thread
 
@@ -396,7 +414,8 @@ class Backend:
         if wait > 0:
             return web.json_response({"code": "rate_limited", "retry_after": round(wait)}, status=429)
         self.last_request = now
-        req = Request(id=secrets.token_hex(8), purpose=purpose, code=code, agent=agent, ip=ip_of(request))
+        rid = (f"r.{self.core.box}." if self.core.box else "") + secrets.token_hex(8)
+        req = Request(id=rid, purpose=purpose, code=code, agent=agent, ip=ip_of(request))
         self.requests[req.id] = req
         audit(backend=NAME, event="grant_requested", request=req.id, agent=agent, ip=req.ip, purpose=purpose, code=code)
         asyncio.ensure_future(self.decide(req))
@@ -546,10 +565,10 @@ class Backend:
         app.router.add_route("*", "/{tail:.*}", self.proxy)
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
-        await web.TCPSite(self.runner, "127.0.0.1", GATE_PORT).start()
-        self.shim = await asyncio.start_server(JsonShim().handle, "127.0.0.1", SHIM_PORT)
+        await web.TCPSite(self.runner, "127.0.0.1", self.port).start()
+        self.shim = await asyncio.start_server(JsonShim(self.shim_port).handle, "127.0.0.1", self.shim_port)
         self.tasks = [asyncio.ensure_future(self.reaper()), asyncio.ensure_future(self.updater())]
-        log.info("pinchtab on 127.0.0.1:%d", GATE_PORT)
+        log.info("pinchtab on 127.0.0.1:%d", self.port)
         await stop.wait()
 
     async def shutdown(self):

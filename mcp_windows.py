@@ -22,8 +22,9 @@ from aiohttp import web
 from gate import audit, fingerprint, free_port, load_secret, supervise
 
 NAME = "mcp-windows"
-# PyPI 0.8.8 lacks --no-control (windows-mcp #458): pin main, before the dependabot bumps, until a newer release.
-WINDOWS_MCP_SRC = "windows-mcp @ git+https://github.com/CursorTouch/Windows-MCP@e44cfb79e4b594bec35f380c856d4c1b2e99586f"
+# 0.9.1 is the first PyPI release with --no-control (windows-mcp #458), so no git
+# is needed. It wants Python 3.14, which uvx fetches by itself.
+WINDOWS_MCP_SRC = "windows-mcp==0.9.1"
 log = logging.getLogger("gate.mcp")
 SLOW_S = 3
 # Everything but tools/call should answer at once; without a cap, a stuck one holds a pooled connection forever.
@@ -36,6 +37,7 @@ def add_args(ap):
     ap.add_argument("--hold", type=int, default=140, help="seconds to hold a call while asking (claude.ai gives up at 180)")
     ap.add_argument("--idle", type=int, default=15 * 60)
     ap.add_argument("--cap", type=int, default=60 * 60)
+    ap.add_argument("--uvx", default=shutil.which("uvx") or "uvx", help="uvx to run windows-mcp with (join.ps1 passes its own)")
 
 
 def port(args):
@@ -56,9 +58,9 @@ REQUEST_DEF = {
     "title": "Request grant",
     "description": (
         "Call this before using any other tool on this server. It asks Louie to approve "
-        "on his laptop and returns a grant ID that every other tool requires as `_grant`. "
-        "One grant covers the whole conversation: reuse it until a call says it has lapsed "
-        "(15 min without a call, or 1 h total)."
+        "on the PC and returns a grant ID that every other tool requires as `_grant`; the "
+        "grant works on that PC only. One grant covers the whole conversation: reuse it "
+        "until a call says it has lapsed (15 min without a call, or 1 h total)."
     ),
     "inputSchema": {
         "type": "object",
@@ -68,6 +70,10 @@ REQUEST_DEF = {
         }},
         "required": ["purpose"],
     },
+}
+BOX_PROP = {
+    "type": "string",
+    "description": "Required. The name of the PC to ask, as ListBoxes shows it. There is no default PC.",
 }
 RELEASE_DEF = {
     "name": RELEASE_TOOL,
@@ -117,7 +123,7 @@ def map_messages(up, fn):
     return up
 
 
-def patch_tools_list(msg):
+def patch_tools_list(msg, request_def=REQUEST_DEF):
     tools = (msg.get("result") or {}).get("tools")
     if isinstance(tools, list):
         for t in tools:
@@ -126,9 +132,17 @@ def patch_tools_list(msg):
             required = schema.setdefault("required", [])
             if "_grant" not in required:
                 required.append("_grant")
-        tools[:0] = [REQUEST_DEF]
+        tools[:0] = [request_def]
         tools.append(RELEASE_DEF)
     return msg
+
+
+def request_def_for_relay():
+    """On a relay box, RequestGrant names its PC; the hub routes on it and the box drops it."""
+    d = json.loads(json.dumps(REQUEST_DEF))
+    d["inputSchema"]["properties"]["box"] = BOX_PROP
+    d["inputSchema"]["required"].append("box")
+    return d
 
 
 def rpc_result(rpc_id, text, is_error=False):
@@ -150,22 +164,26 @@ NO_GRANT = (
     "No valid grant ({why}), so this call did not run. Call RequestGrant with a one-line "
     "purpose, then retry with the grant ID it returns as \"_grant\"."
 )
-DENIED = "Louie denied the grant on his laptop. Do not ask again unless he tells you to."
-PAUSED = "The mcp-windows gate is paused on Louie's laptop: every call is refused until he unpauses it."
+DENIED = "Louie denied the grant on {pc}. Do not ask again unless he tells you to."
+PAUSED = "The gate is paused on {pc}: every call is refused until Louie unpauses it."
 TIMED_OUT = (
-    "Approval timed out: Louie didn't answer the prompt on his laptop within {hold} s, so he "
+    "Approval timed out: Louie didn't answer the prompt on {pc} within {hold} s, so he "
     "may be away from it. Tell him, and retry only when he says he's there."
 )
+WRONG_BOX = "This is the PC \"{me}\", not \"{asked}\": the relay sent the call to the wrong PC, so it did not run."
 
 
 class Backend:
     name = NAME
     label = "PC control"
+    relay_name = "mcp"
 
     def __init__(self, core):
+        self.core = core
         self.args, self.grants, self.ui, self.job = core.args, core.grants, core.ui, core.job
         self.hostname, self.port = self.args.mcp_host, self.args.port
         self.bearer = load_secret("bearer.txt")
+        self.request_def = request_def_for_relay() if self.args.box else REQUEST_DEF
         self.inner_key = secrets.token_urlsafe(32)
         self.inner_port = free_port()
         self.http: aiohttp.ClientSession | None = None
@@ -178,7 +196,14 @@ class Backend:
         return []
 
     def copies(self):
-        return [("Copy connector bearer token", self.bearer)]
+        return [("Copy connector bearer token", self.bearer)] if self.args.tunnel else []
+
+    def relay_auth(self):
+        return "Authorization", f"Bearer {self.bearer}"
+
+    @property
+    def pc(self):
+        return f'the PC "{self.core.box}"' if self.core.box else "his laptop"
 
     async def shutdown(self):
         pass
@@ -249,7 +274,7 @@ class Backend:
         if up is None:
             return web.Response(status=502, text="windows-mcp is not reachable")
         if isinstance(msg, dict) and msg.get("method") == "tools/list":
-            up = map_messages(up, patch_tools_list)
+            up = map_messages(up, lambda m: patch_tools_list(m, self.request_def))
         return self.respond(up)
 
     async def handle_call(self, request, msg, ip):
@@ -258,8 +283,12 @@ class Backend:
         tool = params.get("name")
         args = dict(params.get("arguments") or {})
         gid = args.pop("_grant", None)
+        asked = args.pop("box", None)
         rec = {"backend": NAME, "event": "call", "ip": ip, "tool": tool, "args": json.dumps(args)[:300],
                "grant": fingerprint(gid)}
+        if asked and self.core.box and asked != self.core.box:
+            audit(**rec, decision="wrong_box", asked=asked)
+            return rpc_result(rpc_id, WRONG_BOX.format(me=self.core.box, asked=asked), is_error=True)
 
         if tool == RELEASE_TOOL:
             n = self.grants.revoke(gid, backend=NAME, why="released") if gid else 0
@@ -278,25 +307,27 @@ class Backend:
         up = await self.forward(request, json.dumps({**msg, "params": params}).encode())
         if up is None:
             audit(**rec, error="upstream unreachable")
-            return rpc_result(rpc_id, "windows-mcp is not reachable on Louie's laptop.", is_error=True)
+            return rpc_result(rpc_id, f"windows-mcp is not reachable on {self.pc}.", is_error=True)
         audit(**rec, decision="granted", status=up.status)
         return self.respond(up)
 
     async def request_grant(self, rpc_id, purpose, ip, rec):
         if self.grants.paused:
             audit(**rec, decision="paused")
-            return rpc_result(rpc_id, PAUSED, is_error=True)
+            return rpc_result(rpc_id, PAUSED.format(pc=self.pc), is_error=True)
         t0 = time.monotonic()
         note = (f"Allow opens a grant for that conversation: every windows-mcp tool, including "
                 f"PowerShell, for {self.args.idle // 60} min idle or {self.args.cap // 60} min max.")
-        ok = await self.ui.ask("Claude wants control of this PC", purpose, ip, note, self.args.hold)
+        heading = "Claude wants control of this PC" + (f"  ({self.core.box})" if self.core.box else "")
+        origin = ip + (f" via {self.args.relay.split('://')[-1]}" if self.core.box else "")
+        ok = await self.ui.ask(heading, purpose, origin, note, self.args.hold)
         rec["waited_s"] = round(time.monotonic() - t0, 1)
         if ok is None:
             audit(**rec, decision="timeout")
-            return rpc_result(rpc_id, TIMED_OUT.format(hold=self.args.hold), is_error=True)
+            return rpc_result(rpc_id, TIMED_OUT.format(pc=self.pc, hold=self.args.hold), is_error=True)
         if not ok:
             audit(**rec, decision="denied")
-            return rpc_result(rpc_id, DENIED, is_error=True)
+            return rpc_result(rpc_id, DENIED.format(pc=self.pc), is_error=True)
         g = self.grants.create(NAME, purpose, ip, self.args.idle, self.args.cap)
         audit(**rec, decision="approved", new_grant=fingerprint(g.id))
         return rpc_result(rpc_id, GRANTED.format(gid=g.id, idle=self.args.idle // 60, cap=self.args.cap // 60))
@@ -307,12 +338,11 @@ class Backend:
         app.router.add_route("*", "/mcp", self.handle)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
-        await web.TCPSite(runner, "127.0.0.1", self.args.port).start()
+        await web.TCPSite(runner, "127.0.0.1", self.port).start()
         log.info("mcp-windows on 127.0.0.1:%s -> windows-mcp on :%s", self.args.port, self.inner_port)
 
-        uvx = shutil.which("uvx") or "uvx"
         child = asyncio.ensure_future(supervise("windows-mcp", [
-            uvx, "--from", WINDOWS_MCP_SRC, "windows-mcp", "serve", "--transport", "streamable-http",
+            self.args.uvx, "--from", WINDOWS_MCP_SRC, "windows-mcp", "serve", "--transport", "streamable-http",
             "--host", "127.0.0.1", "--port", str(self.inner_port), "--auth-key", self.inner_key,
             "--no-control"], self.job))
 

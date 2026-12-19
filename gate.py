@@ -2,10 +2,14 @@
 # requires-python = ">=3.11"
 # dependencies = ["aiohttp>=3.9", "pystray>=0.19", "pillow>=10"]
 # ///
-"""Approval gate between cloud Claude and this laptop, with one backend per thing it guards.
+"""Approval gate between cloud Claude and this PC, with one backend per thing it guards.
 
-    claude.ai --> cloudflared --> mcp-windows.louietyj.me --> :9340  --> windows-mcp       (mcp_windows.py)
-                              --> browser.louietyj.me     --> :19870 --> pinchtab bridge   (pinchtab_windows.py)
+    claude.ai --> gate.louietyj.me (relay/worker.js) <--WebSocket-- relay_link.py --> :9340  --> windows-mcp      (mcp_windows.py)
+                                                                                --> :19870 --> pinchtab bridge  (pinchtab_windows.py)
+
+With --box, the PC is one "box" of the relay: it joins once (Louie approves its code
+at gate.louietyj.me/approve) and then dials out, so it needs no tunnel. --tunnel
+still runs the old cloudflared path, alone or beside the relay.
 
 A backend's own credential (the connector bearer, the browser gate key) only lets
 a caller ask. Doing anything needs a grant, and only Louie's click in the approval
@@ -29,24 +33,40 @@ import logging
 import os
 import pathlib
 import queue
+import re
 import secrets
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from tkinter import messagebox, ttk
 
 import pystray
 from PIL import Image, ImageDraw
 
-DATA = pathlib.Path(os.environ["LOCALAPPDATA"]) / "mcp-windows-gate"
-DATA.mkdir(parents=True, exist_ok=True)
+import relay_link
+
+LOCAL = pathlib.Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
+# Moved by set_data() before anything is written. Read these as gate.DATA etc. at
+# call time, never with `from gate import DATA`.
+DATA = LOCAL / "mcp-windows-gate"
 AUDIT = DATA / "audit.jsonl"
+PIDFILE = DATA / "gate.pid"
 
 log = logging.getLogger("gate")
+
+
+def set_data(path):
+    global DATA, AUDIT, PIDFILE
+    DATA = pathlib.Path(path)
+    DATA.mkdir(parents=True, exist_ok=True)
+    AUDIT = DATA / "audit.jsonl"
+    PIDFILE = DATA / "gate.pid"
 
 
 # --------------------------------------------------------------------------- grants
@@ -75,6 +95,8 @@ class Grants:
         self.live: dict[str, Grant] = {}
         self.paused = False
         self.on_change = lambda: None
+        # "g.<box>." on a relay box, so the hub can route a call by its grant.
+        self.prefix = "g_"
 
     def _changed(self):
         # The tray redraw must never fail a request that is granting or using access.
@@ -115,7 +137,7 @@ class Grants:
 
     def create(self, backend, purpose, origin, idle, cap, code=""):
         now = time.time()
-        g = Grant("g_" + secrets.token_urlsafe(18), backend, purpose, origin, idle, cap, now, now, code)
+        g = Grant(self.prefix + secrets.token_urlsafe(18), backend, purpose, origin, idle, cap, now, now, code)
         with self.lock:
             self.live[g.id] = g
         self._changed()
@@ -231,9 +253,6 @@ class KillOnCloseJob:
             self.k32.CloseHandle(wt.HANDLE(h))
 
 
-PIDFILE = DATA / "gate.pid"
-
-
 def _creation_time(k32, handle):
     times = [wt.FILETIME() for _ in range(4)]
     if not k32.GetProcessTimes(wt.HANDLE(handle), *(ctypes.byref(t) for t in times)):
@@ -308,6 +327,7 @@ class UI:
         self.q: queue.Queue = queue.Queue()
         self.root.after(100, self._pump)
         self.window = None
+        self.enroll_win = None
 
     def post(self, *cmd):
         self.q.put(cmd)
@@ -406,6 +426,32 @@ class UI:
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
 
+    def _do_enroll(self, code, url):
+        self._do_enroll_close()
+        w = self.enroll_win = tk.Toplevel(self.root)
+        w.title("Join this PC to the gate")
+        w.attributes("-topmost", True)
+        w.resizable(False, False)
+        tk.Label(w, text="To approve this PC, open on any device:", font=("Segoe UI", 11)).pack(padx=16, pady=(14, 2), anchor="w")
+        link = tk.Label(w, text=url, font=("Segoe UI", 12, "underline"), fg="#1a5fb4", cursor="hand2")
+        link.pack(padx=16, anchor="w")
+        link.bind("<Button-1>", lambda e: webbrowser.open(url))
+        tk.Label(w, text="and enter the code:", font=("Segoe UI", 11)).pack(padx=16, pady=(10, 0), anchor="w")
+        tk.Label(w, text=code, font=("Consolas", 26, "bold")).pack(padx=16, pady=(2, 4), anchor="w")
+        tk.Label(w, text="The code expires in 10 minutes.", font=("Segoe UI", 9), fg="#555").pack(padx=16, pady=(0, 14), anchor="w")
+        w.update_idletasks()
+        w.geometry(f"+{(w.winfo_screenwidth() - w.winfo_width()) // 2}+{(w.winfo_screenheight() - w.winfo_height()) // 3}")
+        w.lift()
+
+    def _do_enroll_close(self):
+        if self.enroll_win is not None:
+            self.enroll_win.destroy()
+            self.enroll_win = None
+
+    def _do_notice_quit(self, text, quit_fn):
+        messagebox.showinfo("Gate", text)
+        threading.Thread(target=quit_fn, daemon=True).start()
+
     def _do_window(self, core):
         """The status window: what has access, what it did, and buttons to stop it."""
         if self.window is not None and self.window.winfo_exists():
@@ -421,6 +467,9 @@ class UI:
 
         header = tk.Label(w, font=("Segoe UI", 12, "bold"))
         header.pack(pady=(10, 2), **pad)
+        relay_label = tk.Label(w, font=("Segoe UI", 9), anchor="w")
+        if core.link:
+            relay_label.pack(**pad)
         status_rows = []
         for b in core.backends:
             row = tk.Frame(w)
@@ -466,6 +515,8 @@ class UI:
                 ttk.Button(foot, text=text, command=lambda v=value: self._do_copy(v)).pack(side="left", padx=(0, 6))
         ttk.Button(foot, text="Open data folder", command=lambda: os.startfile(DATA)).pack(side="right")
         ttk.Button(foot, text="Open audit log", command=lambda: os.startfile(AUDIT)).pack(side="right", padx=6)
+        if core.link:
+            ttk.Button(foot, text="Manage all PCs", command=lambda: webbrowser.open(core.args.relay + "/boxes")).pack(side="right")
 
         shown = {"activity": None}
 
@@ -476,6 +527,7 @@ class UI:
             header.configure(text="Paused: every request and call is refused" if core.grants.paused
                              else f"{len(gs)} live grant(s)", fg="#c0392b" if core.grants.paused else "black")
             paused.set(core.grants.paused)
+            relay_label.configure(text=core.relay_line())
             for b, label, buttons in status_rows:
                 label.configure(text=f"{b.label}: {b.status()}")
                 for btn, enabled in buttons:
@@ -525,6 +577,8 @@ def build_tray(core, on_quit):
         gs = grants.snapshot()
         yield pystray.MenuItem("Open window", lambda: ui.post("window", core), default=True)
         yield pystray.Menu.SEPARATOR
+        if core.link:
+            yield pystray.MenuItem(core.relay_line(), None, enabled=False)
         yield pystray.MenuItem("Paused: every request is refused" if grants.paused
                                else f"{len(gs)} live grant(s)", None, enabled=False)
         for g in gs:
@@ -543,8 +597,12 @@ def build_tray(core, on_quit):
         for b in core.backends:
             for text, value in b.copies():
                 yield pystray.MenuItem(text, copier(value))
+        if core.link:
+            yield pystray.MenuItem("Manage all PCs…", lambda: webbrowser.open(core.args.relay + "/boxes"))
         yield pystray.MenuItem("Open audit log", lambda: os.startfile(AUDIT) if AUDIT.exists() else None)
         yield pystray.MenuItem("Open data folder", lambda: os.startfile(DATA))
+        if core.link:
+            yield pystray.MenuItem("Leave (this PC stops being a box)", lambda: core.leave())
         yield pystray.MenuItem("Quit", lambda: on_quit())
 
     icon = pystray.Icon("windows-gate", tray_image(IDLE), "Gate", pystray.Menu(items))
@@ -574,7 +632,61 @@ class Core:
         self.backends = []
         self.loop: asyncio.AbstractEventLoop | None = None
         self.refresh_tray = lambda: None
+        self.quit = lambda: None
+        self.link: relay_link.RelayLink | None = None
         grants.on_change = self._grants_changed
+
+    @property
+    def box(self):
+        """This PC's name on the relay, or None without one. Joining may rename it."""
+        return self.link.box if self.link else None
+
+    def relay_line(self):
+        if not self.link:
+            return ""
+        return f'This PC: "{self.link.box}" · stays {relay_link.describe_lifetime(self.link.lifetime)} · {self.link.status}'
+
+    def link_state(self):
+        return {"paused": self.grants.paused, "grants": len(self.grants.snapshot()),
+                "chrome_attached": any(getattr(b, "attached", lambda: False)() for b in self.backends)}
+
+    def leave(self):
+        """The hub forgets this PC, its saved key is deleted, and the gate quits."""
+        if self.link and self.loop:
+            fut = self.link.leave()
+            threading.Thread(target=lambda: (fut.result(10), self.quit()), daemon=True).start()
+
+    def on_code(self, code, url, expires):
+        print(f"\n  To approve this PC, open on any device:   {url}\n"
+              f"  and enter the code:                        {code}\n"
+              f"  (expires in 10 min)\n", flush=True)
+        audit(event="join_code", code=code)
+        self.ui.post("enroll", code, url)
+
+    def on_status(self, text):
+        if text.startswith(("approved", "connected")):
+            self.grants.prefix = f"g.{self.link.box}."
+            self.ui.post("enroll_close")
+        if text.startswith("approved"):
+            print(f"  Approved. Joined as \"{self.link.box}\", staying "
+                  f"{relay_link.describe_lifetime(self.link.lifetime)}.\n"
+                  f"  Claude can now ASK for access to this PC; every request shows a dialog here.\n", flush=True)
+            audit(event="joined", box=self.link.box)
+        self.refresh_tray()
+
+    async def run_link(self):
+        try:
+            await self.link.run()
+            why = "the relay link stopped"
+        except relay_link.Ended as e:
+            why = str(e)
+        except Exception as e:
+            log.exception("relay link crashed")
+            why = f"the relay link crashed: {e!r}"
+        audit(event="left_relay", why=why)
+        print(f"\n  This PC left the gate: {why}\n", flush=True)
+        self.ui.post("enroll_close")
+        self.ui.post("notice_quit", f"This PC left the gate: {why}", self.quit)
 
     def label(self, name):
         return next((b.label for b in self.backends if b.name == name), name)
@@ -587,6 +699,8 @@ class Core:
         self.refresh_tray()
         for b in self.backends:
             getattr(b, "grants_changed", lambda: None)()
+        if self.link:
+            self.link.notify()
 
     def set_paused(self, paused):
         self.grants.paused = paused
@@ -607,6 +721,8 @@ class Core:
     async def run(self, stop):
         self.loop = asyncio.get_running_loop()
         tasks = [asyncio.ensure_future(b.run(stop)) for b in self.backends]
+        if self.link:
+            tasks.append(asyncio.ensure_future(self.run_link()))
         if self.args.tunnel:
             cf = shutil.which("cloudflared") or "cloudflared"
             tasks.append(asyncio.ensure_future(supervise("cloudflared", [
@@ -636,6 +752,13 @@ def main():
     import pinchtab_windows
 
     ap = argparse.ArgumentParser()
+    ap.add_argument("--box", help="join the relay as this PC name ([a-z][a-z0-9-]{0,19}); without it, no relay")
+    ap.add_argument("--relay", default="https://gate.louietyj.me", help="the relay's address")
+    ap.add_argument("--lifetime", default="forever",
+                    help="how long this PC stays joined: close (until the parent window closes), idle:2h, 12h, forever")
+    ap.add_argument("--chrome", action="store_true", help="on a relay box, also offer Chrome (pinchtab)")
+    ap.add_argument("--parent-pid", type=int, help="leave the relay when this process exits (join.ps1 passes its own)")
+    ap.add_argument("--data-dir", help="keep state here (the laptop passes its old mcp-windows-gate folder)")
     ap.add_argument("--tunnel", default="", help="named cloudflared tunnel to run (empty: none)")
     ap.add_argument("--no-replace", dest="replace", action="store_false",
                     help="don't terminate a previously started gate (for a side-by-side test copy)")
@@ -643,13 +766,35 @@ def main():
     mcp_windows.add_args(ap)
     pinchtab_windows.add_args(ap)
     args = ap.parse_args()
+    args.relay = args.relay.rstrip("/")
+    if args.box is not None and not re.fullmatch(r"[a-z][a-z0-9-]{0,19}", args.box):
+        ap.error("--box must match [a-z][a-z0-9-]{0,19}")
+    try:
+        args.lifetime = relay_link.parse_lifetime(args.lifetime)
+    except ValueError as e:
+        ap.error(str(e))
+    # Only a PC that stays joined keeps state: anything shorter lives in a temp folder
+    # deleted at exit, takes free ports, and leaves a previous gate alone.
+    persistent = not args.box or args.lifetime == "forever"
+    if args.data_dir:
+        set_data(args.data_dir)
+    elif not args.box:
+        set_data(LOCAL / "mcp-windows-gate")
+    elif persistent:
+        set_data(LOCAL / "windows-gate" / args.box)
+    else:
+        set_data(tempfile.mkdtemp(prefix=f"windows-gate-{args.box}-"))
+    if not persistent:
+        args.port, args.browser_port = free_port(), free_port()
 
     logging.basicConfig(filename=DATA / "gate.log", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
 
-    if args.replace:
+    if args.replace and persistent:
         replace_previous()
-    modules = [m for m in (mcp_windows, pinchtab_windows) if args.only in (None, m.NAME)]
+    # Chrome is the laptop's (no --box) or opted into with --chrome.
+    wanted = {"mcp-windows", *(["pinchtab"] if not args.box or args.chrome else [])}
+    modules = [m for m in (mcp_windows, pinchtab_windows) if m.NAME in wanted and args.only in (None, m.NAME)]
     for port in (m.port(args) for m in modules):
         for _ in range(50):
             with socket.socket() as s:
@@ -664,7 +809,18 @@ def main():
             return
 
     core = Core(args, Grants(), UI(), KillOnCloseJob())
+    if args.box:
+        core.grants.prefix = f"g.{args.box}."
     core.backends = [m.Backend(core) for m in modules]
+    if args.box:
+        version = pathlib.Path(__file__).with_name("VERSION")
+        core.link = relay_link.RelayLink(
+            args.relay, args.box, args.lifetime,
+            {b.relay_name: relay_link.Local(b.port, *b.relay_auth()) for b in core.backends},
+            chrome="pinchtab" in wanted, key_file=DATA / "box.key" if persistent else None,
+            parent_pid=args.parent_pid, hostname=socket.gethostname(),
+            version=version.read_text().strip() if version.exists() else "dev",
+            on_code=core.on_code, on_status=core.on_status, on_pause=core.set_paused, state=core.link_state)
 
     loop = asyncio.new_event_loop()
     stop = asyncio.Event()
@@ -677,6 +833,7 @@ def main():
         icon.stop()
         core.ui.post("quit")
 
+    core.quit = quit_all
     icon, core.refresh_tray = build_tray(core, quit_all)
 
     def run_loop():
@@ -691,6 +848,9 @@ def main():
     threading.Thread(target=icon.run, daemon=True).start()
     core.ui.root.mainloop()
     loop.call_soon_threadsafe(stop.set)
+    if not persistent:
+        logging.shutdown()
+        shutil.rmtree(DATA, ignore_errors=True)
 
 
 if __name__ == "__main__":
