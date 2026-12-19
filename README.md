@@ -145,11 +145,10 @@ Measured against claude.ai (Cowork) on 2026-10-09:
 
 | Piece | Where |
 |---|---|
-| Scheduled task | `mcp-windows-gate`: at logon, as Louie, interactive. A service can't show dialogs. It runs `uvw run --script C:\Users\louie\mcp-windows-gate\gate.py --tunnel mcp-windows`. |
-| Tunnel | Named tunnel `mcp-windows` (`47213dd5-…`), credentials in `~\.cloudflared\47213dd5-….json`, CNAMEs `mcp-windows.louietyj.me` and `browser.louietyj.me`. The gate writes its ingress rules to `cloudflared.yml`. |
-| Connector | claude.ai → `mcp-windows`, URL `https://mcp-windows.louietyj.me/mcp`, bearer from the tray's "Copy connector bearer token" |
-| Skill | claude-skills `web-browser/windows.json`: `browser.louietyj.me` and the key from the tray's "Copy browser gate key", shipped in the skill zip |
-| State | `%LOCALAPPDATA%\mcp-windows-gate\`: `bearer.txt`, `browser-key.txt`, `audit.jsonl` (each event tagged with its backend), `gate.pid`, `gate.log`, `windows-mcp.log`, `cloudflared.log`, and `pinchtab\` (the bridge's binaries, config and `bridge.log`) |
+| Scheduled task | `mcp-windows-gate`: at logon, as Louie, interactive. A service can't show dialogs. It runs `uvw run --script C:\Users\louie\mcp-windows-gate\gate.py --box louietyj-pc --lifetime forever --chrome --data-dir C:\Users\louie\AppData\Local\mcp-windows-gate` (since 2026-12-19; the checkout tracks `main`). |
+| Relay | Joined as `louietyj-pc`; its key is `box.key` in the data folder. Connector and skill: see "The relay's deployment". |
+| Old tunnel | Retired 2026-12-19: named tunnel `mcp-windows` (`47213dd5-…`), credentials in `~\.cloudflared\47213dd5-….json`, CNAMEs `mcp-windows.louietyj.me` and `browser.louietyj.me`. `--tunnel mcp-windows` would still run it. |
+| State | `%LOCALAPPDATA%\mcp-windows-gate\`: `box.key`, `audit.jsonl` (each event tagged with its backend), `gate.pid`, `gate.log`, `windows-mcp.log`, and `pinchtab\` (the bridge's binaries, config and `bridge.log`); `bearer.txt` and `browser-key.txt` serve only the old tunnel |
 
 The gate supervises windows-mcp (`uvx --from <git pin> windows-mcp serve --transport streamable-http … --no-control`; see `WINDOWS_MCP_SRC` in `mcp_windows.py`), the bridge and `cloudflared tunnel run`, restarting windows-mcp and cloudflared if they die. All of them sit in a kill-on-close job object, so they exit with the gate. Its dependencies are declared inline (PEP 723), so `uv run --script` needs no install step.
 
