@@ -38,6 +38,7 @@ function Say($text) { Write-Host "  $text" }
 Write-Host ""
 Write-Host ("Windows Gate: " + $(if ($Portable) { "run without installing" } else { "install" }))
 
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $uv = Join-Path $UvDir "uv.exe"
 if (-not (Test-Path $uv) -or -not ((& $uv --version) -match [regex]::Escape($UvVersion))) {
     $tmp = Join-Path $env:TEMP ("uv-" + [guid]::NewGuid())
@@ -48,7 +49,8 @@ if (-not (Test-Path $uv) -or -not ((& $uv --version) -match [regex]::Escape($UvV
         Remove-Item $zip
         throw "The uv download failed its SHA-256 check (got $hash). Nothing was installed."
     }
-    Expand-Archive $zip $tmp
+    # Not Expand-Archive: modules such as PSCX replace it with one that behaves differently.
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp)
     New-Item -ItemType Directory -Force $UvDir | Out-Null
     Copy-Item (Join-Path $tmp "uv-$UvVersion.data\scripts\*.exe") $UvDir -Force
     Remove-Item -Recurse -Force $zip, $tmp
@@ -61,7 +63,6 @@ $sha = "$(Invoke-RestMethod "https://api.github.com/repos/$Repo/commits/$Ref" `
 $zip = Join-Path $env:TEMP ("wg-" + [guid]::NewGuid() + ".zip")
 Invoke-WebRequest "https://codeload.github.com/$Repo/zip/$sha" -OutFile $zip -UseBasicParsing
 New-Item -ItemType Directory -Force $App | Out-Null
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 $z = [IO.Compression.ZipFile]::OpenRead($zip)
 try {
     foreach ($e in $z.Entries) {
