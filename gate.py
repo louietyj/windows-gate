@@ -657,6 +657,7 @@ class Core:
         self.backends = []
         self.loop: asyncio.AbstractEventLoop | None = None
         self.refresh_tray = lambda: None
+        self.toast = lambda text: None  # a Windows notification from the tray icon
         self.quit = lambda: None
         self.link: relay_link.RelayLink | None = None
         self.settings = None  # app.Settings, when installed or portable
@@ -764,6 +765,7 @@ class Core:
             tasks.append(asyncio.ensure_future(self.run_link()))
         if self.args.app:
             import app
+            app.announce_update(self)
             self.update_now = asyncio.Event()
             tasks += [asyncio.ensure_future(app.serve_show(self)),
                       asyncio.ensure_future(app.update_loop(self, self.update_now))]
@@ -903,6 +905,7 @@ def main():
 
     core.quit = quit_all
     icon, core.refresh_tray = build_tray(core, quit_all)
+    core.toast = lambda text: icon.notify(text, "Windows Gate")
 
     def run_loop():
         asyncio.set_event_loop(loop)

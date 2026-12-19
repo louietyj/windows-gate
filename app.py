@@ -31,6 +31,7 @@ NAME_RE = r"[a-z][a-z0-9-]{0,19}"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "Windows Gate"
 CHECK_EVERY = 6 * 3600
+UPDATED = "updated.json"  # left by an update for the restarted copy to announce
 APP_FILES = re.compile(r"^[^/]+/([A-Za-z0-9_]+\.py|gate\.py\.lock|windows-gate\.ico|uninstall\.ps1)$")
 
 
@@ -209,6 +210,17 @@ def latest_sha(branch):
         return r.read().decode().strip()
 
 
+def commit_title(sha):
+    """The commit's first line, for the "updated" message; empty if GitHub won't say."""
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/commits/{sha}",
+                                     headers={"Accept": "application/vnd.github+json", "User-Agent": "windows-gate"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)["commit"]["message"].splitlines()[0]
+    except Exception:
+        return ""
+
+
 def newest(branch):
     """(branch, sha) to update to. A branch that is gone (merged, deleted) falls back to main."""
     try:
@@ -253,6 +265,22 @@ def install_update(sha, branch="main"):
         raise
 
 
+def announce_update(core):
+    """After an update's restart, say what it updated to: a window if Louie asked for it,
+    else a tray notification."""
+    path = gate.DATA / UPDATED
+    try:
+        note = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    path.unlink(missing_ok=True)
+    text = f"Windows Gate updated to {note['to'][:7]} (was {note['from'][:7]})" + (f": {note['title']}" if note.get("title") else ".")
+    if note.get("manual"):
+        core.ui.post("notice", text)
+    else:
+        core.toast(text)
+
+
 async def update_loop(core, check_now):
     """Check every few hours (and when asked); install only while no grant is live."""
     try:
@@ -269,10 +297,16 @@ async def update_loop(core, check_now):
                     if forced:
                         core.ui.post("notice", f"Windows Gate is up to date ({version()}).")
                 else:
+                    if forced:
+                        core.ui.post("notice", f"Updating Windows Gate to {sha[:7]}; it restarts "
+                                     + ("once the open grant ends." if core.grants.snapshot() else "in a moment."))
                     while core.grants.snapshot():
                         await asyncio.sleep(60)
                     gate.audit(event="updating", old=version(), new=sha[:12], branch=branch)
+                    note = {"from": version(), "to": sha[:12], "title": await asyncio.to_thread(commit_title, sha),
+                            "manual": forced}
                     await asyncio.to_thread(install_update, sha, branch)
+                    (gate.DATA / UPDATED).write_text(json.dumps(note))
                     relaunch()
                     return
         except Exception as e:

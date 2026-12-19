@@ -165,6 +165,7 @@ class Updates(unittest.IsolatedAsyncioTestCase):
         now = asyncio.Event()
         now.set()
         with mock.patch.object(app, "latest_sha", lambda ref: sha), \
+                mock.patch.object(app, "commit_title", lambda sha: "Make it better"), \
                 mock.patch.object(app, "relaunch", lambda: relaunched.append(1)), \
                 mock.patch.object(app, "CHECK_EVERY", 0.1):
             task = asyncio.ensure_future(app.update_loop(core, now))
@@ -181,6 +182,22 @@ class Updates(unittest.IsolatedAsyncioTestCase):
         notices, relaunched = await self.run_loop("abcdef1234567890" + "0" * 24, [])
         self.assertEqual(relaunched, [1])
         self.assertEqual((self.app_dir / "VERSION").read_text(), "abcdef123456")
+        self.assertIn("Updating Windows Gate to abcdef1", notices[0][1])
+
+    def announced(self, note):
+        (gate.DATA / app.UPDATED).write_text(json.dumps(note))
+        shown, toasts = [], []
+        core = types.SimpleNamespace(ui=types.SimpleNamespace(post=lambda *a: shown.append(a[1])), toast=toasts.append)
+        app.announce_update(core)
+        self.assertFalse((gate.DATA / app.UPDATED).exists())
+        return shown, toasts
+
+    def test_the_restarted_copy_says_what_it_updated_to(self):
+        note = {"from": "old000000000", "to": "abcdef123456", "title": "Make it better"}
+        self.assertEqual(self.announced({**note, "manual": True}),
+                         (["Windows Gate updated to abcdef1 (was old0000): Make it better"], []))
+        self.assertEqual(self.announced({**note, "manual": False}),
+                         ([], ["Windows Gate updated to abcdef1 (was old0000): Make it better"]))
 
     def test_a_deleted_branch_falls_back_to_main(self):
         def latest(branch):
